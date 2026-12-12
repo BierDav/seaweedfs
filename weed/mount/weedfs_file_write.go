@@ -62,10 +62,19 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Write", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	if wfs.shuttingDown.Load() {
+		return 0, fuse.EIO
+	}
 
 	entry := fh.GetEntry()
 	if entry == nil {
 		return 0, fuse.OK
+	}
+
+	// The bytes the filer kept inside the entry, as a write before this one.
+	if err := fh.bufferInlineContent(entry.Entry, tsNs); err != nil {
+		glog.Errorf("%v", err)
+		return 0, writeErrorToFuseStatus(err)
 	}
 
 	// Size and times cover only the bytes buffered, or the next flush
@@ -90,10 +99,10 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		}
 		fh.pendingAppend = true
 	}
-	entry.Content = nil
 	oldFileSize := int64(entry.Attributes.FileSize)
 	newFileSize := max(offset+int64(len(data)), oldFileSize)
 	entry.Attributes.FileSize = uint64(newFileSize)
+	entry.Attributes.Md5 = nil
 
 	// POSIX: writes update mtime and ctime. Stamp the entry now so the
 	// flush path persists the write time rather than overwriting any
@@ -123,8 +132,15 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	// Invalidate the mtime cache so the next Open will not set FOPEN_KEEP_CACHE.
 	wfs.invalidateOpenMtimeCache(in.NodeId)
 
-	// POSIX: clear SUID/SGID bits on write by non-root users.
-	if in.Uid != 0 {
+	// POSIX: a write by a caller other than root clears the SUID and SGID
+	// bits. For an unknown caller the kernel decides: it clears the bits
+	// itself before a buffered write, and flags a direct I/O write by a
+	// caller without CAP_FSETID.
+	if in.Uid == unknownCallerId {
+		if in.WriteFlags&fuse.WRITE_KILL_SUIDGID != 0 {
+			entry.Attributes.FileMode &^= 0o6000
+		}
+	} else if in.Uid != 0 {
 		entry.Attributes.FileMode &^= 0o6000
 	}
 

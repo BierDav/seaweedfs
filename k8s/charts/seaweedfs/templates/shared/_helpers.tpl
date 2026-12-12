@@ -269,13 +269,67 @@ true
 {{- end -}}
 {{- end -}}
 
-{{/* Lance namespace URL the worker's Lance container maintains; empty when unreachable */}}
+{{/* The S3 service's Lance namespace URL, for a worker pinned before 4.56; empty when it serves none */}}
 {{- define "seaweedfs.worker.lanceNamespaceUrl" -}}
-{{- if .Values.worker.namespaceUrl -}}
-{{- .Values.worker.namespaceUrl -}}
-{{- else if and .Values.s3.enabled .Values.s3.lancePort -}}
+{{- if and .Values.s3.enabled .Values.s3.lancePort -}}
 {{- printf "http://%s.%s:%d" (include "seaweedfs.componentName" (list . "s3")) (include "seaweedfs.namespace" .) (int .Values.s3.lancePort) -}}
 {{- end -}}
+{{- end -}}
+
+{{/* "true" when the worker runs its Lance container: an S3 gateway of this release serves a Lance namespace, or the worker serves an external admin, which names its cluster's */}}
+{{- define "seaweedfs.worker.lanceEnabled" -}}
+{{- if or (include "seaweedfs.worker.lanceNamespaceUrl" .) .Values.filer.s3.enabled .Values.worker.adminServer -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+The message queue broker beside an S3 gateway, for (list $ "s3"|"filer"|"allInOne"),
+as JSON: "args" are its flags and "port" the port it serves, 0 when it cannot run.
+Unflagged, weed starts it only with grpc.msg_broker TLS, which enableSecurity
+writes, and on 17777; defaults are left out so images without these flags start.
+allInOne.s3 inherits s3's mqBroker and mqBrokerPort when null.
+*/}}
+{{- define "seaweedfs.mqBroker" -}}
+{{- $root := index . 0 -}}
+{{- $component := index . 1 -}}
+{{- $prefix := "" -}}
+{{- $name := "s3.mqBroker" -}}
+{{- $mode := $root.Values.s3.mqBroker -}}
+{{- $port := $root.Values.s3.mqBrokerPort -}}
+{{- if eq $component "filer" -}}
+{{- $prefix = "s3." -}}
+{{- $name = "filer.s3.mqBroker" -}}
+{{- $mode = $root.Values.filer.s3.mqBroker -}}
+{{- $port = $root.Values.filer.s3.mqBrokerPort -}}
+{{- else if eq $component "allInOne" -}}
+{{- if not (kindIs "invalid" $root.Values.allInOne.s3.mqBroker) -}}
+{{- $name = "allInOne.s3.mqBroker" -}}
+{{- $mode = $root.Values.allInOne.s3.mqBroker -}}
+{{- end -}}
+{{- if not (kindIs "invalid" $root.Values.allInOne.s3.mqBrokerPort) -}}
+{{- $port = $root.Values.allInOne.s3.mqBrokerPort -}}
+{{- end -}}
+{{- end -}}
+{{- $mode = ternary "auto" (toString $mode | lower) (kindIs "invalid" $mode) -}}
+{{- if not (has $mode (list "auto" "true" "false")) -}}
+{{- fail (printf "%s must be auto, true or false, not %q" $name $mode) -}}
+{{- end -}}
+{{- $port = int ($port | default 0) -}}
+{{- $runs := false -}}
+{{- if and (gt $port 0) (or (eq $mode "true") (and (eq $mode "auto") $root.Values.global.seaweedfs.enableSecurity)) -}}
+{{- $runs = true -}}
+{{- end -}}
+{{- $args := list -}}
+{{- if or (eq $mode "false") (eq $port 0) -}}
+{{- $args = append $args (printf "-%smq.broker=false" $prefix) -}}
+{{- else if eq $mode "true" -}}
+{{- $args = append $args (printf "-%smq.broker=true" $prefix) -}}
+{{- end -}}
+{{- if and $runs (ne $port 17777) -}}
+{{- $args = append $args (printf "-%smq.broker.port=%d" $prefix $port) -}}
+{{- end -}}
+{{- dict "args" (join " " $args) "port" (ternary $port 0 $runs) | toJson -}}
 {{- end -}}
 
 {{/* Return the proper volume image */}}
@@ -782,6 +836,65 @@ on install.
   "legacySecret" (list .Values.s3.reuseLegacySecret .Values.s3.legacySecretName)
   "auditLogConfig" (list .Values.s3.auditLogConfig .Values.filer.s3.auditLogConfig)
   | toJson | sha256sum -}}
+{{- end -}}
+
+{{/*
+The s3-config-reloader sidecar of the filer and S3 pods. It checks the mounted identities file every
+second and sends SIGHUP to SeaweedFS when it changes, so SeaweedFS loads it again without a restart.
+It only signals once SeaweedFS listens on its S3 port, because SeaweedFS registers the reload when it
+starts serving S3, and it sends one SIGHUP when it starts, which catches changes made while it was not
+running. It needs the pod's process namespace to see SeaweedFS, and the same user to signal it, so it
+uses the component's image and container security context.
+Usage: include "seaweedfs.s3.configReloaderContainer" (dict "root" $ "image" <image> "port" <S3 port>
+  "resources" <resources> "securityContext" <the component's containerSecurityContext>)
+*/}}
+{{- define "seaweedfs.s3.configReloaderContainer" -}}
+- name: s3-config-reloader
+  image: {{ .image }}
+  imagePullPolicy: {{ default "IfNotPresent" .root.Values.global.seaweedfs.imagePullPolicy }}
+  command:
+    - /bin/sh
+    - -c
+    - |
+      config_file=/etc/sw/seaweedfs_s3_config
+      # /proc/net/tcp lists ports in hex, and 0A is the state LISTEN.
+      s3_port=$(printf '%04X' {{ .port }})
+      last_hash=""
+      warned=""
+      while sleep 1; do
+        current_hash=$(sha256sum "$config_file" 2>/dev/null | cut -d' ' -f1)
+        if [ -z "$current_hash" ] || [ "$current_hash" = "$last_hash" ]; then
+          continue
+        fi
+        if ! grep -qE ":$s3_port [0-9A-F]+:[0-9A-F]+ 0A " /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
+          continue
+        fi
+        signalled=""
+        for process_dir in /proc/[0-9]*; do
+          if [ "$(cat "$process_dir/comm" 2>/dev/null)" = "weed" ] && kill -HUP "${process_dir#/proc/}" 2>/dev/null; then
+            echo "S3 config changed (sha256 $current_hash), sent SIGHUP to weed (PID ${process_dir#/proc/})"
+            signalled=1
+          fi
+        done
+        if [ -n "$signalled" ]; then
+          last_hash=$current_hash
+          warned=""
+        elif [ -z "$warned" ]; then
+          echo "S3 config changed, but no weed process is visible: the pod must share its process namespace, and the sidecar must run as the same user as SeaweedFS" >&2
+          warned=1
+        fi
+      done
+  volumeMounts:
+    - name: config-users
+      mountPath: /etc/sw
+      readOnly: true
+  {{- with .resources }}
+  resources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- if .securityContext.enabled }}
+  securityContext: {{- omit .securityContext "enabled" | toYaml | nindent 4 }}
+  {{- end }}
 {{- end -}}
 
 {{/* Master ConfigMap checksum, ignoring commonLabels so labels do not roll the pods */}}

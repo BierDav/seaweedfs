@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -28,6 +29,8 @@ type FileHandle struct {
 	// Nested handle lock order: wfs.fhLockTable[fh.fh] -> entryLock ->
 	// LockedEntry.RWMutex. Paths may use a subset, but must never acquire an
 	// earlier lock while holding a later one. Release in reverse order.
+	// Only CopyFileRange holds the fhLockTable locks of two handles at once; it
+	// takes them in ascending FileHandleId order.
 	entryLock       sync.RWMutex
 	entryChunkGroup *filer.ChunkGroup
 	inode           uint64
@@ -54,6 +57,9 @@ type FileHandle struct {
 	// nothing to delete after all can tell its own mark from a later one.
 	deleteEpoch uint64
 	isRenamed   bool // set by Rename before waiting for async flush; skips old-path metadata flush
+	// nameTaken is set when another mount's rename took the name of this
+	// unpublished create; its publication is refused from then on.
+	nameTaken bool
 	// linkRefresh is the hard link id of a link change whose stored entry
 	// could not be read; the next flush reads it before publishing.
 	linkRefresh []byte
@@ -143,6 +149,9 @@ func (fh *FileHandle) RememberPath(fullPath util.FullPath) {
 		return
 	}
 	fh.savedDir, fh.savedName = fullPath.DirAndName()
+	if fh.wfs != nil {
+		fh.wfs.exportedHandles.RememberPath(fh.inode, fullPath)
+	}
 }
 
 func (fh *FileHandle) GetEntry() *LockedEntry {
@@ -175,6 +184,10 @@ func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 		if fh.entryChunkGroup != nil {
 			_ = fh.entryChunkGroup.Close()
 		}
+		// Record the chunk -> path index before the chunk group resolves any
+		// manifest chunk: that resolution reads the manifest from a volume server
+		// and needs the entry's read token.
+		fh.wfs.readAuth.Track(fh.FullPath(), entry.Chunks)
 		var resolveManifestErr error
 		fh.entryChunkGroup, resolveManifestErr = filer.NewChunkGroup(fh.wfs.LookupFn(), fh.wfs.chunkCache, entry.Chunks, fh.wfs.option.ConcurrentReaders, fh.wfs.CacheInvalidator(), fh.wfs.manifestCache, fh.wfs.readerCacheBudget)
 		if resolveManifestErr != nil {
@@ -223,6 +236,7 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 		inSent[contentChunkKey(c)] = true
 	}
 	merged = proto.Clone(merged).(*filer_pb.Entry)
+	fh.wfs.readAuth.Track(fh.FullPath(), merged.Chunks)
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		chunks := merged.Chunks
 		for _, c := range e.Chunks {
@@ -249,6 +263,7 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 // naming them would send reads to needles a vacuum removes. Chunks attached
 // after snapshot was taken were not part of the merge and stay.
 func (fh *FileHandle) installRewrittenChunks(snapshot, rewritten []*filer_pb.FileChunk) {
+	fh.wfs.readAuth.Track(fh.FullPath(), rewritten)
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		chunks := withChunksAttachedSince(snapshot, rewritten, e.Chunks)
 		e.Chunks = chunks
@@ -258,6 +273,26 @@ func (fh *FileHandle) installRewrittenChunks(snapshot, rewritten []*filer_pb.Fil
 		}
 		fh.chunkViewStale.Store(err != nil)
 	})
+}
+
+// installStoredChunks gives the handle the chunks an acknowledged create
+// stored when they differ from those sent held (the filer folds a flat list):
+// they are its base, and a later merge takes the chunks the handle holds that
+// its base lacks for writes of its own.
+func (fh *FileHandle) installStoredChunks(stored, sent *filer_pb.Entry) {
+	count := make(map[string]int, len(sent.GetChunks()))
+	for _, c := range sent.GetChunks() {
+		count[contentChunkKey(c)]++
+	}
+	same := len(stored.GetChunks()) == len(sent.GetChunks())
+	for _, c := range stored.GetChunks() {
+		key := contentChunkKey(c)
+		same = same && count[key] > 0
+		count[key]--
+	}
+	if !same {
+		fh.installRewrittenChunks(sent.Chunks, stored.Chunks)
+	}
 }
 
 // withChunksAttachedSince returns processed, the chunks a flush made from
@@ -295,7 +330,7 @@ func (fh *FileHandle) mergePeerContent(peer, base *filer_pb.Entry) bool {
 		local = proto.Clone(e).(*filer_pb.Entry)
 	})
 	mark := fh.markSince(base)
-	merged, ok := mergeContentEntry(peer, base, local, local, mark.truncatedTo, mark.rewrote)
+	merged, ok := fh.wfs.mergeOwnContent(mark.unfoldOwn(peer, local), base, local, local, mark)
 	ok = ok && mergeKeepsBuffered(merged, local)
 	if ok {
 		fh.rebaseEntry(merged, local)
@@ -311,12 +346,90 @@ func mergeKeepsBuffered(merged, local *filer_pb.Entry) bool {
 }
 
 // baseMark records what the handle did over base that its entry does not
-// show: the lowest size a truncate set (-1 for none), and a whole-file
-// rewrite of its chunks.
+// show: the lowest size a truncate set (-1 for none), a whole-file rewrite of
+// its chunks, and what the flushes that failed over base sent where the filer
+// may have stored one (committed with its answer lost).
 type baseMark struct {
 	base        *filer_pb.Entry
 	truncatedTo int64
 	rewrote     bool
+	folds       []*chunkFold
+	sent        *sentChunks
+}
+
+// sentChunks holds what the chunks such flushes sent add over base: the file
+// ids base lacks, and the references a truncate shortened from base's files.
+// Every copy of a mark over one base shares it, and it only grows until the
+// base moves: the filer may hold any of those flushes, and a merge that
+// forgot one of its chunks would refuse the handle's own cut write as a
+// peer's. Each id is kept once.
+type sentChunks struct {
+	sync.Mutex
+	ids map[string]bool
+}
+
+// maxFailedFolds bounds the folds of failed flushes a handle keeps over one
+// base. A stored manifest of a fold past it is read when a refused merge
+// cannot place it.
+const maxFailedFolds = 4
+
+// noteFailedFlush records a flush that failed over the current base: its
+// fold, and the chunks it sent.
+func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk) {
+	fh.markBase(func(m *baseMark) {
+		if f != nil && len(m.folds) < maxFailedFolds {
+			m.folds = append(m.folds[:len(m.folds):len(m.folds)], f)
+		}
+		if m.sent == nil {
+			m.sent = &sentChunks{ids: make(map[string]bool, len(sent))}
+		}
+		inBase := make(map[string]bool, 2*len(m.base.GetChunks()))
+		for _, c := range m.base.GetChunks() {
+			inBase[contentFileIdKey(c)] = true
+			inBase[contentChunkKey(c)] = true
+		}
+		m.sent.Lock()
+		defer m.sent.Unlock()
+		for _, c := range sent {
+			if key := contentFileIdKey(c); !inBase[key] {
+				m.sent.ids[key] = true
+			} else if ref := contentChunkKey(c); !inBase[ref] {
+				m.sent.ids[ref] = true
+			}
+		}
+	})
+}
+
+// unfoldOwn returns stored with the manifests of the handle's failed flushes
+// replaced by the chunks they hold, and without the chunks those flushes sent
+// that local no longer holds: they are the handle's own writes, which it has
+// cut or replaced since, not a peer's.
+func (m baseMark) unfoldOwn(stored, local *filer_pb.Entry) *filer_pb.Entry {
+	for _, f := range m.folds {
+		stored = f.unfold(stored)
+	}
+	if m.sent == nil || stored == nil {
+		return stored
+	}
+	inLocal := make(map[string]bool, len(local.GetChunks()))
+	for _, c := range local.GetChunks() {
+		inLocal[contentChunkKey(c)] = true
+	}
+	var kept []*filer_pb.FileChunk
+	m.sent.Lock()
+	for _, c := range stored.Chunks {
+		key := contentChunkKey(c)
+		if !m.sent.ids[contentFileIdKey(c)] && !m.sent.ids[key] || inLocal[key] {
+			kept = append(kept, c)
+		}
+	}
+	m.sent.Unlock()
+	if len(kept) == len(stored.Chunks) {
+		return stored
+	}
+	stored = proto.Clone(stored).(*filer_pb.Entry)
+	stored.Chunks = kept
+	return stored
 }
 
 func (fh *FileHandle) markBase(update func(m *baseMark)) {
@@ -354,7 +467,7 @@ func (fh *FileHandle) adoptPeerBase(base *filer_pb.Entry) {
 	old := fh.baseEntry.Swap(base)
 	if m := fh.sinceBase.Load(); m != nil && m.base == old {
 		moved := *m
-		moved.base = base
+		moved.base, moved.folds, moved.sent = base, nil, nil
 		fh.sinceBase.CompareAndSwap(m, &moved)
 	}
 }
@@ -370,6 +483,66 @@ func (fh *FileHandle) markSince(base *filer_pb.Entry) baseMark {
 // setAuthoritativeBase installs the base snapshot a local ack acknowledged.
 func (fh *FileHandle) setAuthoritativeBase(base *filer_pb.Entry) {
 	fh.baseEntry.Store(base)
+}
+
+// installCreated puts the handle in the state Create leaves it in: a deferred
+// create dirty with no filer base, an eager one clean on the entry the filer
+// acknowledged. The caller holds the handle's lock, or has not exposed the
+// handle yet.
+func (fh *FileHandle) installCreated(entry *filer_pb.Entry, deferred bool) {
+	fh.dirtyMetadata = deferred
+	if deferred {
+		// A local placeholder, not an acknowledged filer base.
+		fh.baseEntry.Store(nil)
+		return
+	}
+	fh.setAuthoritativeBase(proto.Clone(entry).(*filer_pb.Entry))
+}
+
+// fileIdentity is the inode number, creation time and hard link mark of the
+// file the handle holds, as its entry records them.
+func (fh *FileHandle) fileIdentity() (inode uint64, crtime int64, hardLink bool) {
+	fh.entry.RLock()
+	defer fh.entry.RUnlock()
+	if e := fh.entry.Entry; e != nil {
+		if a := e.Attributes; a != nil {
+			inode, crtime = a.Inode, a.Crtime
+		}
+		hardLink = len(e.HardLinkId) > 0
+	}
+	return
+}
+
+// holdsAnotherFileThan reports whether the handle holds a file other than the
+// one the event is about.
+func (fh *FileHandle) holdsAnotherFileThan(inv meta_cache.EntryInvalidation) bool {
+	heldInode, _, heldHardLink := fh.fileIdentity()
+	return anotherFile(inv, heldInode, heldHardLink)
+}
+
+// holdsLaterFileThan reports whether the event is about an earlier file of
+// the name than the one the handle holds: another file, created before it.
+func (fh *FileHandle) holdsLaterFileThan(inv meta_cache.EntryInvalidation) bool {
+	heldInode, heldCrtime, heldHardLink := fh.fileIdentity()
+	return inv.Crtime != 0 && anotherFile(inv, heldInode, heldHardLink) && inv.Crtime < heldCrtime
+}
+
+// anotherFile reports whether the event is about another file than the one
+// numbered heldInode: both carry an inode number from their creators and the
+// numbers differ. Zero says nothing, and a hard link is known by its link
+// record instead.
+func anotherFile(inv meta_cache.EntryInvalidation, heldInode uint64, heldHardLink bool) bool {
+	eventInode := inv.FileInode()
+	return eventInode != 0 && !heldHardLink && heldInode != 0 && heldInode != eventInode
+}
+
+// unpublishedCreate reports a file this mount created whose deferred create
+// has not reached the filer yet: Create leaves such a handle dirty with no
+// base, and the first successful flush installs one. The filer holds nothing
+// of the file, so an event at its name from another mount is about another
+// file. The caller holds the handle's lock.
+func (fh *FileHandle) unpublishedCreate() bool {
+	return fh.dirtyMetadata && fh.baseEntry.Load() == nil
 }
 
 // advanceEntryVersion raises the entry version, never regresses it, and
@@ -409,6 +582,7 @@ func (fh *FileHandle) UpdateEntry(fn func(entry *filer_pb.Entry)) *filer_pb.Entr
 }
 
 func (fh *FileHandle) AddChunks(chunks []*filer_pb.FileChunk) {
+	fh.wfs.readAuth.Track(fh.FullPath(), chunks)
 	fh.entry.AppendChunks(chunks)
 }
 

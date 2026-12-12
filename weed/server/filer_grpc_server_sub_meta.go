@@ -656,6 +656,9 @@ func (p *gapPass) resolve(ctx context.Context, cursor *log_buffer.MessagePositio
 		}
 		return p.park(ctx, cursor, latch, p.dataChan, "no readable in-memory entries yet")
 	}
+	// Memory serves the cursor: a park for entries the ring lacked ends only
+	// here, and its clock left running gives up the next gap at once.
+	p.gapStall.resumed()
 	return gapProceed
 }
 
@@ -704,6 +707,7 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 	defer cancelSubscription()
 	defer func() { err = fs.endOfSubscription(stream.Context(), err) }()
 	peerAddress := findClientAddress(ctx, 0)
+	ctx = filer.WithPeerLogFiles(ctx)
 
 	isReplacing, alreadyKnown, clientName := fs.addClient("", req.ClientName, peerAddress, req.PathPrefix, req.ClientId, req.ClientEpoch)
 	if isReplacing {

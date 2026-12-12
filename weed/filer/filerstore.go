@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"golang.org/x/sync/errgroup"
 )
 
 const CountEntryChunksForGzip = 50
@@ -16,8 +18,9 @@ var (
 	ErrKvNotImplemented                      = errors.New("kv not implemented yet")
 	ErrKvNotFound                            = errors.New("kv: not found")
 	// ErrTransactionConflict marks a commit the store refused because another
-	// writer changed a key the transaction wrote after it began. Running the
-	// transaction again reads that write.
+	// writer changed a key the transaction read or wrote. No writes from the
+	// refused transaction were committed; an unknown commit result must not
+	// carry this sentinel. Running the transaction again reads the other write.
 	ErrTransactionConflict = errors.New("transaction conflict")
 )
 
@@ -43,9 +46,53 @@ type FilerStore interface {
 
 	KvPut(ctx context.Context, key []byte, value []byte) (err error)
 	KvGet(ctx context.Context, key []byte) (value []byte, err error)
+	// KvBatchGet returns the values of the keys the store holds, by key. A
+	// key it does not hold is left out.
+	KvBatchGet(ctx context.Context, keys [][]byte) (values map[string][]byte, err error)
 	KvDelete(ctx context.Context, key []byte) (err error)
 
 	Shutdown()
+}
+
+// KvGetEach reads the keys with kvGet, up to concurrency of them at a time,
+// for a store without a batch read of its own. A key not found is left out.
+func KvGetEach(ctx context.Context, kvGet func(context.Context, []byte) ([]byte, error), keys [][]byte, concurrency int) (map[string][]byte, error) {
+	values := make(map[string][]byte, len(keys))
+	if concurrency <= 1 {
+		for _, key := range keys {
+			value, err := kvGet(ctx, key)
+			if errors.Is(err, ErrKvNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			values[string(key)] = value
+		}
+		return values, nil
+	}
+	var mu sync.Mutex
+	g, gCtx := errgroup.WithContext(ctx)
+	g.SetLimit(concurrency)
+	for _, key := range keys {
+		g.Go(func() error {
+			value, err := kvGet(gCtx, key)
+			if errors.Is(err, ErrKvNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			mu.Lock()
+			values[string(key)] = value
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return values, nil
 }
 
 // ErrUnsupportedEntryScan is returned by EntryScanner.ScanEntries, before
@@ -71,6 +118,19 @@ type EntryScanner interface {
 	ScanEntries(ctx context.Context, dirPath util.FullPath, fn func(ctx context.Context, entry *Entry) error) error
 }
 
+// ErrUnsupportedRecursiveListing is returned by RecursiveLister, before any
+// entry is listed, when the store cannot list below dirPath in path order.
+var ErrUnsupportedRecursiveListing = errors.New("recursive listing not supported by this filer store")
+
+// RecursiveLister is an optional FilerStore capability: list the entries below
+// dirPath, directories included, in byte order of their full paths. Only
+// paths after startPath that start with dirPath + "/" + prefix are listed;
+// prefix may hold "/". lastPath is the last path the store read, and a
+// listing continues after it.
+type RecursiveLister interface {
+	ListRecursivePrefixedEntries(ctx context.Context, dirPath, startPath util.FullPath, prefix string, limit int64, eachEntryFunc ListEachEntryFunc) (lastPath util.FullPath, err error)
+}
+
 type BucketAware interface {
 	OnBucketCreation(bucket string)
 	OnBucketDeletion(bucket string)
@@ -90,6 +150,30 @@ type Debuggable interface {
 // transaction that its writes do not use.
 type IsolatingTransactionStore interface {
 	IsolatesTransactions() bool
+}
+
+// ConflictRefusingStore protects a read-modify-write of one entry and its
+// shared KV records. Entry and KV operations must use the context's transaction,
+// keep its writes invisible until commit, and leave none behind on rollback.
+// If another writer changes a key this transaction both reads and writes after
+// its read version, CommitTransaction must refuse with ErrTransactionConflict.
+// Read/write conflicts suffice; blind writes need not conflict with each other.
+//
+// TiKV and FoundationDB implement this capability. It does not promise that
+// bulk operations such as DeleteFolderChildren stay inside the transaction.
+// Other stores must opt in only after their entry and KV paths, isolation and
+// conflict errors have been checked; having BeginTransaction alone is not enough.
+type ConflictRefusingStore interface {
+	RefusesConflictingCommits() bool
+}
+
+// ExpiredLeftoverStore is implemented by a store whose rows expire on their
+// own and can leave part of an entry behind, as the redis stores leave its
+// name in the parent directory's list.
+type ExpiredLeftoverStore interface {
+	// RemoveExpiredLeftover removes what is left of the entry at fullpath
+	// once its row is gone, and reports whether there was anything.
+	RemoveExpiredLeftover(ctx context.Context, fullpath util.FullPath) (removed bool, err error)
 }
 
 // OverwritingStore is implemented by a store without transactions whose

@@ -12,6 +12,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -289,12 +290,21 @@ func isCanceledStreamingError(err error) bool {
 	return errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled
 }
 
+// streamCanceled reports whether a stream failed because its request was
+// canceled. net/http cancels the request context once a write to the client
+// fails, so a client hanging up mid-body surfaces in err as a broken pipe or a
+// connection reset rather than as context.Canceled.
+func streamCanceled(ctx context.Context, err error) bool {
+	return isCanceledStreamingError(err) || ctx.Err() == context.Canceled
+}
+
 // writeStreamErrorResponse answers a stream failure unless the stream already
 // wrote a response. A canceled error is answered too: the idle timeout and a
 // shared lookup canceled by another request both cancel it while the client is
 // still connected, and returning silently would send that client an empty 200.
 // A client that has gone away never sees the write; it is answered
-// ClientDisconnected so that an aborted download does not count as a 5xx.
+// ClientDisconnected so that an aborted download does not count as a 5xx. A
+// KMS refusal to decrypt gets its KMS error, as PUT and CopyObject answer it.
 func writeStreamErrorResponse(w http.ResponseWriter, r *http.Request, err error) {
 	var streamErr *StreamError
 	if errors.As(err, &streamErr) && streamErr.ResponseWritten {
@@ -308,7 +318,7 @@ func writeStreamErrorResponse(w http.ResponseWriter, r *http.Request, err error)
 		s3err.WriteErrorResponse(w, r, s3err.ErrClientDisconnected)
 		return
 	}
-	s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+	s3err.WriteErrorResponse(w, r, MapKMSErrorToS3Error(err))
 }
 
 // logCanceledStream logs a canceled stream at V(3) when the request context is
@@ -551,7 +561,7 @@ func (s3a *S3ApiServer) serveDirectoryContent(w http.ResponseWriter, r *http.Req
 	if r.Method != http.MethodHead && len(entry.Content) == 0 && len(entry.Chunks) > 0 {
 		sseType := s3a.detectPrimarySSEType(entry)
 		if err := s3a.streamFromVolumeServersWithSSE(w, r, entry, sseType, bucket, object, ""); err != nil {
-			if isCanceledStreamingError(err) {
+			if streamCanceled(r.Context(), err) {
 				logCanceledStream(r, "serveDirectoryContent", bucket, object, err)
 			} else {
 				glog.Errorf("serveDirectoryContent: failed to stream %s/%s: %v", bucket, object, err)
@@ -635,6 +645,7 @@ func (s3a *S3ApiServer) serveDirectoryContent(w http.ResponseWriter, r *http.Req
 	w.WriteHeader(statusCode)
 	if len(content) > 0 {
 		if _, err := w.Write(content); err != nil {
+			BucketReadAborted(err, r)
 			glog.Errorf("serveDirectoryContent: failed to write response: %v", err)
 		}
 	}
@@ -684,7 +695,7 @@ func (s3a *S3ApiServer) decryptDirectoryContent(r *http.Request, entry *filer_pb
 	}
 	if err != nil {
 		glog.Errorf("decryptDirectoryContent: %v", err)
-		return nil, s3err.ErrInternalError
+		return nil, MapKMSErrorToS3Error(err)
 	}
 	content, readErr := io.ReadAll(reader)
 	if readErr != nil {
@@ -862,6 +873,17 @@ func (s3a *S3ApiServer) processConditionalHeaders(w http.ResponseWriter, r *http
 // missing-key answer still carries the delete marker's headers when the
 // condition failed against one, so a resuming client can tell a deleted key
 // from one that never existed.
+// writeLatestVersionLookupError answers NoSuchKey only when the object is
+// missing; a lookup that failed answers a server error the client can retry.
+func (s3a *S3ApiServer) writeLatestVersionLookupError(w http.ResponseWriter, r *http.Request, bucket string, err error) {
+	code := classifyCopySourceError(nil, err)
+	if code == s3err.ErrNoSuchKey {
+		s3a.writeAnonymousAwareNotFound(w, r, bucket, code)
+		return
+	}
+	s3err.WriteErrorResponse(w, r, code)
+}
+
 func (s3a *S3ApiServer) writeConditionalCheckError(w http.ResponseWriter, r *http.Request, bucket, object, handlerName string, result ConditionalHeaderResult) {
 	if result.ErrorCode == s3err.ErrNoSuchKey && result.DeleteMarker != nil {
 		s3a.writeDeleteMarkerResponse(w, r, bucket, object, handlerName, result.DeleteMarker, "", "")
@@ -1031,7 +1053,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
 					glog.Errorf("GetObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
+					s3a.writeLatestVersionLookupError(w, r, bucket, err)
 					return
 				}
 			} else if errors.Is(versionsErr, filer_pb.ErrNotFound) {
@@ -1054,7 +1076,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
 					glog.Errorf("GetObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
+					s3a.writeLatestVersionLookupError(w, r, bucket, err)
 					return
 				}
 			}
@@ -1189,7 +1211,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 	streamTime = time.Since(tStream)
 	if err != nil {
 		switch {
-		case isCanceledStreamingError(err):
+		case streamCanceled(r.Context(), err):
 			logCanceledStream(r, "GetObjectHandler", bucket, object, err)
 		case errors.Is(err, context.DeadlineExceeded):
 			glog.Warningf("GetObjectHandler: deadline exceeded while streaming %s/%s: %v", bucket, object, err)
@@ -1266,6 +1288,7 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 				BucketTrafficSent(int64(written), r)
 			}
 			if err != nil {
+				BucketReadAborted(err, r)
 				return newStreamErrorWithResponse(err)
 			}
 			return nil
@@ -1278,6 +1301,7 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 			BucketTrafficSent(int64(written), r)
 		}
 		if err != nil {
+			BucketReadAborted(err, r)
 			return newStreamErrorWithResponse(err)
 		}
 		return nil
@@ -1489,8 +1513,9 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 			return newStreamErrorWithResponse(err)
 		}
+		BucketReadAborted(err, r)
 		switch {
-		case isCanceledStreamingError(err):
+		case streamCanceled(r.Context(), err):
 			// Client disconnected mid-stream (e.g. Nginx upstream timeout, browser cancel) - expected
 			glog.V(3).Infof("streamFromVolumeServers: client disconnected after writing %d bytes: %v", written, err)
 		case errors.Is(err, context.DeadlineExceeded):
@@ -1583,6 +1608,7 @@ func (s3a *S3ApiServer) serveObjectFromRemoteMount(w http.ResponseWriter, r *htt
 		BucketTrafficSent(cw.written, r)
 	}
 	if copyErr != nil {
+		BucketReadAborted(copyErr, r)
 		glog.V(2).Infof("streamFromVolumeServers: origin stream %s/%s ended after %d bytes: %v", bucket, object, cw.written, copyErr)
 		return true, copyErr
 	}
@@ -1774,6 +1800,7 @@ func (s3a *S3ApiServer) streamFromVolumeServersWithSSE(w http.ResponseWriter, r 
 				// nothing written yet -- the caller writes the S3 error response
 				return err
 			}
+			BucketReadAborted(err, r)
 			return newStreamErrorWithResponse(err)
 		}
 		body.Commit()
@@ -1921,11 +1948,14 @@ func (s3a *S3ApiServer) streamFromVolumeServersWithSSE(w http.ResponseWriter, r 
 		BucketTrafficSent(copied, r)
 	}
 	if copyErr != nil {
-		glog.Errorf("Failed to copy full object: copied %d bytes: %v", copied, copyErr)
+		if !streamCanceled(r.Context(), copyErr) {
+			glog.Errorf("Failed to copy full object: copied %d bytes: %v", copied, copyErr)
+		}
 		if !body.committed {
 			// nothing written yet -- the caller writes the S3 error response
 			return copyErr
 		}
+		BucketReadAborted(copyErr, r)
 		return newStreamErrorWithResponse(copyErr)
 	}
 	body.Commit()
@@ -1938,7 +1968,7 @@ func (s3a *S3ApiServer) streamFromVolumeServersWithSSE(w http.ResponseWriter, r 
 // Returns the number of bytes written and any error
 func (s3a *S3ApiServer) streamDecryptedRangeFromChunks(ctx context.Context, w io.Writer, entry *filer_pb.Entry, offset int64, size int64, sseType string, decryptionKey interface{}) (int64, error) {
 	lookupFileIdFn := s3a.createLookupFileIdFunction()
-	resolvedChunks, _, err := filer.ResolveChunkManifest(ctx, lookupFileIdFn, entry.GetChunks(), offset, offset+size, s3a.filerClient)
+	resolvedChunks, _, err := filer.ResolveChunkManifest(ctx, lookupFileIdFn, entry.GetChunks(), offset, offset+size, s3a.filerClient, true)
 	if err != nil {
 		return 0, err
 	}
@@ -2006,7 +2036,9 @@ func (s3a *S3ApiServer) streamDecryptedRangeFromChunks(ctx context.Context, w io
 			}
 		}
 		if copyErr != nil {
-			glog.Errorf("streamDecryptedRangeFromChunks: copy error after writing %d bytes (expected %d): %v", written, chunkView.ViewSize, copyErr)
+			if !streamCanceled(ctx, copyErr) {
+				glog.Errorf("streamDecryptedRangeFromChunks: copy error after writing %d bytes (expected %d): %v", written, chunkView.ViewSize, copyErr)
+			}
 			return totalWritten, fmt.Errorf("failed to copy decrypted chunk data: %w", copyErr)
 		}
 
@@ -2403,7 +2435,7 @@ func (s3a *S3ApiServer) getEncryptedStreamFromVolumes(ctx context.Context, entry
 	lookupFileIdFn := s3a.createLookupFileIdFunction()
 
 	// Resolve chunks
-	resolvedChunks, _, err := filer.ResolveChunkManifest(ctx, lookupFileIdFn, chunks, offset, offset+size, s3a.filerClient)
+	resolvedChunks, _, err := filer.ResolveChunkManifest(ctx, lookupFileIdFn, chunks, offset, offset+size, s3a.filerClient, true)
 	if err != nil {
 		return nil, err
 	}
@@ -2468,6 +2500,26 @@ func (s3a *S3ApiServer) addSSEResponseHeadersFromEntry(w http.ResponseWriter, r 
 	}
 }
 
+// objectContentType is the Content-Type GET and HEAD send for entry, and a
+// metadata=true listing shows: the stored type, else inode/symlink for a
+// symlink, else one guessed from the name.
+func objectContentType(entry *filer_pb.Entry) string {
+	mimeType := entry.GetAttributes().GetMime()
+	if mimeType == "" && os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0 {
+		// The name says nothing about an empty body; call it what file(1) does.
+		mimeType = s3_constants.SymlinkContentType
+	}
+	if mimeType == "" && entry.GetName() != "" {
+		if ext := filepath.Ext(entry.GetName()); ext != "" {
+			mimeType = mime.TypeByExtension(ext)
+		}
+	}
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	return mimeType
+}
+
 // setResponseHeaders sets all standard HTTP response headers from entry metadata
 func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, totalSize int64) {
 	// Safety check: entry must be valid
@@ -2494,25 +2546,11 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 		w.Header().Set("Last-Modified", modTime.Format(http.TimeFormat))
 	}
 
-	// Set Content-Type
-	mimeType := ""
-	if entry.Attributes != nil && entry.Attributes.Mime != "" {
-		mimeType = entry.Attributes.Mime
-	}
-	if mimeType == "" {
-		// Try to detect from entry name
-		if entry.Name != "" {
-			ext := filepath.Ext(entry.Name)
-			if ext != "" {
-				mimeType = mime.TypeByExtension(ext)
-			}
-		}
-	}
-	if mimeType != "" {
-		w.Header().Set("Content-Type", mimeType)
-	} else {
-		w.Header().Set("Content-Type", "application/octet-stream")
-	}
+	// A symlink made through a mount holds no data, so it reads as an empty
+	// object; its type and target below tell it apart from an empty file.
+	isSymlink := os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0
+
+	w.Header().Set("Content-Type", objectContentType(entry))
 
 	// Set custom headers from entry.Extended (user metadata)
 	// Use direct map assignment to preserve original header casing (matches proxy behavior)
@@ -2527,20 +2565,22 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 			if strings.HasPrefix(lowerKey, "xattr-") || strings.HasPrefix(lowerKey, extAmzPrefixLower) || strings.HasPrefix(lowerKey, taggingPrefixLower) || s3_constants.IsSeaweedFSInternalHeader(lowerKey) {
 				continue
 			}
-			// Support backward compatibility: migrate old non-canonical format to canonical format
-			// OLD: "x-amz-meta-foo" → NEW: "X-Amz-Meta-foo" (preserving suffix case)
+			// AWS sends user metadata all lowercase, and some SDKs match the
+			// x-amz-meta- prefix case-sensitively and drop anything else.
 			headerKey := k
-			if len(k) >= 11 && strings.EqualFold(k[:11], "x-amz-meta-") {
-				// Normalize to AWS S3 format: "X-Amz-Meta-" prefix with lowercase suffix
-				// AWS S3 returns user metadata with the suffix in lowercase
-				suffix := k[len("x-amz-meta-"):]
-				headerKey = s3_constants.AmzUserMetaPrefix + strings.ToLower(suffix)
-				if glog.V(4) && k != headerKey {
-					glog.Infof("Normalizing user metadata header %q to %q in response", k, headerKey)
-				}
+			if strings.HasPrefix(lowerKey, "x-amz-meta-") {
+				headerKey = lowerKey
 			}
 			w.Header()[headerKey] = []string{string(v)}
 		}
+	}
+
+	// The target goes out as user metadata, the one place AWS has for an
+	// object's own fields. It is not followed: it names a path on the client
+	// that made it. A target may hold any byte but NUL, so it is escaped like a
+	// key under encoding-type=url.
+	if isSymlink {
+		w.Header()[s3_constants.AmzMetaSymlinkTarget] = []string{urlPathEscape(entry.Attributes.GetSymlinkTarget())}
 	}
 
 	// Set tag count header (matches filer logic)
@@ -2721,7 +2761,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
 					glog.Errorf("HeadObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
+					s3a.writeLatestVersionLookupError(w, r, bucket, err)
 					return
 				}
 			} else if errors.Is(versionsErr, filer_pb.ErrNotFound) {
@@ -2744,7 +2784,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
 					glog.Errorf("HeadObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
+					s3a.writeLatestVersionLookupError(w, r, bucket, err)
 					return
 				}
 			}
@@ -3226,7 +3266,7 @@ func buildMultipartSSEKMSReader(chunks []*filer_pb.FileChunk, fetchChunk func(*f
 				glog.V(4).Infof("Decrypting SSE-KMS chunk %s with KeyID=%s", fileId, kmsKey.KeyID)
 				dec, decErr := CreateSSEKMSDecryptedReader(raw, kmsKey)
 				if decErr != nil {
-					return nil, fmt.Errorf("failed to decrypt chunk: %v", decErr)
+					return nil, fmt.Errorf("failed to decrypt chunk: %w", decErr)
 				}
 				return dec, nil
 			},
@@ -3697,7 +3737,7 @@ func (s3a *S3ApiServer) doCacheRemoteObjectOnFiler(ctx context.Context, filer pb
 		return s3a.doCacheRemoteObject(ctx, dir, name)
 	}
 	var cachedEntry *filer_pb.Entry
-	err := pb.WithFilerClient(false, 0, filer, s3a.option.GrpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+	err := pb.WithGrpcFilerClient(false, 0, filer, s3a.option.GrpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
 		resp, cacheErr := client.CacheRemoteObjectToLocalCluster(ctx, &filer_pb.CacheRemoteObjectToLocalClusterRequest{
 			Directory: dir,
 			Name:      name,

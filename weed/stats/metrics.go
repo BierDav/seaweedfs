@@ -226,6 +226,25 @@ var (
 			Buckets:   prometheus.ExponentialBuckets(0.0001, 2, 24),
 		}, []string{"type"})
 
+	// The mounts and the S3 gateway reach the filer over gRPC; the request
+	// counter and histogram above see its HTTP API only.
+	FilerGrpcRequestCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFiler,
+			Name:      "grpc_request_total",
+			Help:      "Counter of filer gRPC requests, by method and gRPC status code.",
+		}, []string{"method", "code"})
+
+	FilerGrpcRequestHistogram = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFiler,
+			Name:      "grpc_request_seconds",
+			Help:      "Bucketed histogram of filer gRPC request processing time, by method.",
+			Buckets:   prometheus.ExponentialBuckets(0.0001, 2, 24),
+		}, []string{"method"})
+
 	FilerInFlightRequestsGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: Namespace,
@@ -548,6 +567,14 @@ var (
 			Help:      "Number of read only volumes.",
 		}, []string{"collection", "type"})
 
+	VolumeServerEcShardDiskMismatchGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "ec_shard_disk_mismatch",
+			Help:      "Mounted EC shards whose file on disk is gone or replaced (ghost) or changed size (stale_size).",
+		}, []string{"reason"})
+
 	VolumeServerMaxVolumeCounter = prometheus.NewGauge(
 		prometheus.GaugeOpts{
 			Namespace: Namespace,
@@ -757,6 +784,14 @@ var (
 			Help:      "Reads of an EC interval served by reconstructing from other shards; success means reconstruction produced data, not that the needle passed validation.",
 		}, []string{"result"})
 
+	VolumeServerEcShardCopyFailures = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "ec_shard_copy_failures_total",
+			Help:      "Counter of failed EC shard copies into this server by collection and reason.",
+		}, []string{"collection", "reason"})
+
 	S3RequestCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: Namespace,
@@ -764,6 +799,14 @@ var (
 			Name:      "request_total",
 			Help:      "Counter of s3 requests.",
 		}, []string{"type", "code", "bucket"})
+
+	S3ReadAbortedCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "read_aborted_total",
+			Help:      "Counter of s3 object reads that failed after the response status was sent, by bucket and cause.",
+		}, []string{"bucket", "cause"})
 
 	S3HandlerCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -853,6 +896,79 @@ var (
 			Name:      "uploaded_objects",
 			Help:      "Number of objects uploaded in each bucket.",
 		}, []string{"bucket"})
+
+	S3NotificationRecordsCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_records_total",
+			Help:      "Bucket event records per target, counted once when acked by the broker or dropped.",
+		}, []string{"target", "result"})
+
+	S3NotificationRecordsLateCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_records_late_total",
+			Help:      "Bucket event records per target still neither acked nor dropped when their request answered.",
+		}, []string{"target"})
+
+	S3NotificationQueueDepthGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_queue_depth",
+			Help:      "Bucket event records waiting to reach a target's topic.",
+		}, []string{"target"})
+
+	S3NotificationPublishWaitHistogram = prometheus.NewHistogram(
+		prometheus.HistogramOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_publish_wait_seconds",
+			Help:      "Time a request waited for its bucket event records to be acked.",
+			Buckets:   prometheus.ExponentialBuckets(0.001, 2, 12),
+		})
+
+	S3NotificationDeliveredCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_delivered_records_total",
+			Help:      "Bucket event records a forwarder delivered to its target.",
+		}, []string{"target"})
+
+	S3NotificationSendRetriesCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_send_retries_total",
+			Help:      "Sends to a target that failed and are retried.",
+		}, []string{"target"})
+
+	S3NotificationRetentionGapCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_retention_gap_records_total",
+			Help:      "Bucket event records retention removed from a target's topic before they were delivered.",
+		}, []string{"target"})
+
+	S3NotificationSkippedCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_skipped_records_total",
+			Help:      "Bucket event records a forwarder skipped because they cannot be decoded or rendered.",
+		}, []string{"target", "reason"})
+
+	S3NotificationLagGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_lag_records",
+			Help:      "Undelivered bucket event records the gateway forwarding a target can see: current ranges, ranges held back behind an older generation, and sealed retired ranges; an old range still being sealed after a repartition is not counted.",
+		}, []string{"target"})
 
 	S3BucketSizeBytesGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -1130,6 +1246,8 @@ func init() {
 	Gather.MustRegister(FilerHandlerCounter)
 	Gather.MustRegister(FilerRequestHistogram)
 	Gather.MustRegister(FilerInFlightRequestsGauge)
+	Gather.MustRegister(FilerGrpcRequestCounter)
+	Gather.MustRegister(FilerGrpcRequestHistogram)
 	Gather.MustRegister(FilerInFlightUploadBytesGauge)
 	Gather.MustRegister(FilerInFlightUploadCountGauge)
 	Gather.MustRegister(FilerStoreCounter)
@@ -1172,6 +1290,7 @@ func init() {
 	Gather.MustRegister(VolumeServerVolumeGauge)
 	Gather.MustRegister(VolumeServerMaxVolumeCounter)
 	Gather.MustRegister(VolumeServerReadOnlyVolumeGauge)
+	Gather.MustRegister(VolumeServerEcShardDiskMismatchGauge)
 	Gather.MustRegister(VolumeServerDiskSizeGauge)
 	Gather.MustRegister(VolumeServerResourceGauge)
 	Gather.MustRegister(VolumeServerDiskErrorGauge)
@@ -1195,11 +1314,13 @@ func init() {
 	Gather.MustRegister(VolumeServerECRebuildHistogram)
 	Gather.MustRegister(VolumeServerECRebuildCounter)
 	Gather.MustRegister(VolumeServerECReconstructedIntervalCounter)
+	Gather.MustRegister(VolumeServerEcShardCopyFailures)
 	Gather.MustRegister(MasterUnderReplicatedVolumes)
 	Gather.MustRegister(MasterWritableVolumesPerDisk)
 	Gather.MustRegister(MasterVolumeCreationCounter)
 
 	Gather.MustRegister(S3RequestCounter)
+	Gather.MustRegister(S3ReadAbortedCounter)
 	Gather.MustRegister(S3HandlerCounter)
 	Gather.MustRegister(S3RequestHistogram)
 	Gather.MustRegister(S3InFlightRequestsGauge)
@@ -1211,6 +1332,15 @@ func init() {
 	Gather.MustRegister(S3BucketTrafficSentBytesCounter)
 	Gather.MustRegister(S3DeletedObjectsCounter)
 	Gather.MustRegister(S3UploadedObjectsCounter)
+	Gather.MustRegister(S3NotificationRecordsCounter)
+	Gather.MustRegister(S3NotificationRecordsLateCounter)
+	Gather.MustRegister(S3NotificationQueueDepthGauge)
+	Gather.MustRegister(S3NotificationPublishWaitHistogram)
+	Gather.MustRegister(S3NotificationDeliveredCounter)
+	Gather.MustRegister(S3NotificationSendRetriesCounter)
+	Gather.MustRegister(S3NotificationRetentionGapCounter)
+	Gather.MustRegister(S3NotificationSkippedCounter)
+	Gather.MustRegister(S3NotificationLagGauge)
 	Gather.MustRegister(S3BucketSizeBytesGauge)
 	Gather.MustRegister(S3BucketPhysicalSizeBytesGauge)
 	Gather.MustRegister(S3BucketObjectCountGauge)
@@ -1316,6 +1446,7 @@ func DeleteBucketMetrics(bucket string) {
 
 	labels := prometheus.Labels{"bucket": bucket}
 	c := S3RequestCounter.DeletePartialMatch(labels)
+	c += S3ReadAbortedCounter.DeletePartialMatch(labels)
 	c += S3RequestHistogram.DeletePartialMatch(labels)
 	c += S3TimeToFirstByteHistogram.DeletePartialMatch(labels)
 	c += S3BucketTrafficReceivedBytesCounter.DeletePartialMatch(labels)
@@ -1406,6 +1537,15 @@ func UpdateBucketSizeMetrics(bucket string, logicalSize, physicalSize float64, o
 	S3BucketPhysicalSizeBytesGauge.WithLabelValues(bucket).Set(physicalSize)
 	S3BucketObjectCountGauge.WithLabelValues(bucket).Set(objectCount)
 	RecordBucketActiveTime(bucket)
+}
+
+// ResetBucketSizeMetrics drops the size, object count, quota and read-only series of every bucket.
+func ResetBucketSizeMetrics() {
+	S3BucketSizeBytesGauge.Reset()
+	S3BucketPhysicalSizeBytesGauge.Reset()
+	S3BucketObjectCountGauge.Reset()
+	S3BucketQuotaBytesGauge.Reset()
+	S3BucketReadOnlyGauge.Reset()
 }
 
 // UpdateBucketQuotaMetrics updates the per-bucket quota gauges. A non-positive

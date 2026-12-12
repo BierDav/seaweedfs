@@ -20,6 +20,8 @@ const (
 	TablesPath       = s3_constants.DefaultBucketsPath
 	DefaultAccountID = "000000000000"
 	DefaultRegion    = "us-east-1"
+	// StagedTablesDirName holds the Iceberg stage-create markers of a bucket.
+	StagedTablesDirName = ".iceberg_staged"
 
 	// Extended entry attributes for metadata storage
 	ExtendedKeyTableBucket     = s3_constants.ExtS3TablesPrefix + "tableBucket"
@@ -614,6 +616,9 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 		IdentityActions:  getIdentityActions(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
+	if canonicalARN == bucketARN {
+		ctx.ResourceTags = bucketTags
+	}
 	if resourceARN != "" &&
 		matchesDenyStatement(operation, principal, bucketPolicy, canonicalARN, ctx) {
 		return false
@@ -626,12 +631,18 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 }
 
 func (h *S3TablesHandler) readTags(ctx context.Context, client filer_pb.SeaweedFilerClient, path string) (map[string]string, error) {
-	data, err := h.getExtendedAttribute(ctx, client, path, ExtendedKeyTags)
+	entry, err := h.lookupEntry(ctx, client, path)
 	if err != nil {
-		if errors.Is(err, ErrAttributeNotFound) {
-			return nil, nil
-		}
 		return nil, err
+	}
+	return tagsFromEntry(entry)
+}
+
+// tagsFromEntry is readTags on an entry already looked up.
+func tagsFromEntry(entry *filer_pb.Entry) (map[string]string, error) {
+	data, err := extendedAttr(entry, ExtendedKeyTags)
+	if err != nil {
+		return nil, nil
 	}
 	tags := make(map[string]string)
 	if err := json.Unmarshal(data, &tags); err != nil {

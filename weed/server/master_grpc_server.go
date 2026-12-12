@@ -296,7 +296,11 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 		if (dn == nil && heartbeat.Ip != "") || priorState {
 			ms.Topo.NoteAllocationEvidence()
 		}
-		ms.Topo.Sequence.SetMax(heartbeat.MaxFileKey)
+		reporter := util.JoinHostPort(heartbeat.Ip, int(heartbeat.Port))
+		if dn != nil {
+			reporter = dn.Url()
+		}
+		ms.Topo.ReportMaxFileKey(reporter, heartbeat.MaxFileKey)
 		ms.Topo.UpAdjustMaxVolumeId(needle.VolumeId(heartbeat.MaxVolumeIdSeen))
 		// A HasNoVolumes report still carries the reporter's LastSeenTopologyId;
 		// skipping it would let an EC-only veteran's stale id miss the mismatch
@@ -314,6 +318,9 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			rack := dc.GetOrCreateRack(rackName)
 			dn = rack.GetOrCreateDataNode(heartbeat.Ip, int(heartbeat.Port), int(heartbeat.GrpcPort), heartbeat.PublicUrl, heartbeat.Id, heartbeat.MaxVolumeCounts)
 			glog.V(0).Infof("added volume server %d: %v (id=%s, ip=%v:%d) %v", dn.Counter, dn.Id(), heartbeat.Id, heartbeat.GetIp(), heartbeat.GetPort(), heartbeat.LocationUuids)
+			if ms.Topo.DefaultPlacementStandsOut(dcName, rackName) {
+				glog.Warningf("volume server %v registered in data center %q rack %q while other volume servers name theirs; set -dataCenter and -rack on it", dn.Id(), dcName, rackName)
+			}
 			uuidlist, err := ms.RegisterUuids(heartbeat)
 			if err != nil {
 				if stream_err := stream.Send(&master_pb.HeartbeatResponse{
@@ -342,6 +349,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 
 		glog.V(4).Infof("master received heartbeat %s", heartbeat.String())
 		stats.MasterReceivedHeartbeatCounter.WithLabelValues("total").Inc()
+		dn.SetLastHeartbeat(time.Now())
 
 		// Every heartbeat may carry the state, so a master that just took over
 		// learns about a server already in maintenance from the first one.
@@ -562,6 +570,12 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 	}
 	peerAddress := pb.ServerAddress(clientAddress)
 
+	if req.ClientType == cluster.MasterType && !ms.isConfiguredMaster(peerAddress) {
+		if err := ms.checkGrpcAdminAuth(stream.Context()); err != nil {
+			return err
+		}
+	}
+
 	// buffer by 1 so we don't end up getting stuck writing to stopChan forever
 	stopChan := make(chan bool, 1)
 
@@ -570,6 +584,10 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 	for _, update := range ms.Cluster.AddClusterNode(req.FilerGroup, req.ClientType, cluster.DataCenter(req.DataCenter), cluster.Rack(req.Rack), peerAddress, req.Version) {
 		glog.V(1).Infof("Cluster: %s node %s added to group '%s'", req.ClientType, peerAddress, req.FilerGroup)
 		ms.broadcastToClients(update)
+	}
+	if req.ClientType == cluster.S3Type {
+		ms.Cluster.SetLancePort(req.FilerGroup, peerAddress, req.LancePort)
+		ms.Cluster.SetS3Endpoint(req.FilerGroup, peerAddress, req.S3Endpoint)
 	}
 	ms.updateLockRing(req, peerAddress)
 	ms.clusterNodeLock.Unlock()
@@ -714,10 +732,10 @@ func (ms *MasterServer) initialLockRingUpdate(clientType string, filerGroup stri
 	if ms.LockRingManager == nil {
 		return nil
 	}
-	// Filers are ring members; S3 gateways and mounts are lock clients that
-	// need the same view to dial a key's primary directly. All get the initial
-	// snapshot; later membership changes already broadcast to every client.
-	if clientType != cluster.FilerType && clientType != cluster.S3Type && clientType != cluster.MountType {
+	// Filers are ring members; S3 gateways, mounts and MQ brokers are lock
+	// clients that need the same view to dial a key's primary directly. All get
+	// the initial snapshot; later membership changes already broadcast to every client.
+	if clientType != cluster.FilerType && clientType != cluster.S3Type && clientType != cluster.MountType && clientType != cluster.BrokerType {
 		return nil
 	}
 

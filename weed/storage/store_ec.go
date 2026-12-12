@@ -230,6 +230,30 @@ func ecFreeShardCount(loc *DiskLocation, dataShardCount int) int32 {
 	return free
 }
 
+// CheckMountedEcShards compares every mounted EC shard with its file on disk,
+// logs each mismatch and returns the counts per reason.
+func (s *Store) CheckMountedEcShards() map[string]int {
+	counts := map[string]int{erasure_coding.EcShardGhost: 0, erasure_coding.EcShardStaleSize: 0}
+	for _, location := range s.Locations {
+		var shards []*erasure_coding.EcVolumeShard
+		location.ecVolumesLock.RLock()
+		for _, ecVolume := range location.ecVolumes {
+			shards = append(shards, ecVolume.Shards...)
+		}
+		location.ecVolumesLock.RUnlock()
+		for _, shard := range shards {
+			if reason := shard.DiskMismatch(); reason != "" {
+				counts[reason]++
+				glog.Warningf("ec shard %d.%d on %s: mounted %d bytes, %s on disk", shard.VolumeId, shard.ShardId, location.Directory, shard.Size(), reason)
+			}
+		}
+	}
+	for reason, n := range counts {
+		stats.VolumeServerEcShardDiskMismatchGauge.WithLabelValues(reason).Set(float64(n))
+	}
+	return counts
+}
+
 func (s *Store) CollectErasureCodingHeartbeat() *master_pb.Heartbeat {
 	var ecShardMessages []*master_pb.VolumeEcShardInformationMessage
 	collectionEcShardSize := make(map[string]int64)
@@ -1277,8 +1301,9 @@ func (s *Store) cachedLookupEcShardLocations(ecVolume *erasure_coding.EcVolume) 
 // to peers or reconstruction first.
 var errShardQuarantined = fmt.Errorf("ec shard on a quarantined disk: %w", errShardNotLocal)
 
-// ecReadHintTimeout bounds asking a delisted holder, which may have stopped
-// answering, before the read reconstructs the shard.
+// ecReadHintTimeout bounds a one-byte probe of a holder that may have stopped
+// answering: a delisted holder before the read reconstructs the shard, or a
+// holder a delete retry asks.
 var ecReadHintTimeout = 5 * time.Second
 
 // askEcShardReadHints reports whether a delisted holder of the shard journaled
