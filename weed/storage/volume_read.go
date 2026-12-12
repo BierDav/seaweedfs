@@ -128,20 +128,22 @@ func (v *Volume) readNeedle(n *needle.Needle, readOption *ReadOption, onReadSize
 		}
 	}
 	count = int(n.DataSize)
-	if !n.HasTtl() {
-		return
-	}
-	ttlMinutes := n.Ttl.Minutes()
-	if ttlMinutes == 0 {
-		return
-	}
-	if !n.HasLastModifiedDate() {
-		return
-	}
-	if time.Now().Before(time.Unix(0, int64(n.AppendAtNs)).Add(time.Duration(ttlMinutes) * time.Minute)) {
+	if !isNeedleTtlExpired(n, time.Now()) {
 		return
 	}
 	return -1, ErrorNotFound
+}
+
+// isNeedleTtlExpired applies the needle's own TTL, counted from its append time.
+func isNeedleTtlExpired(n *needle.Needle, now time.Time) bool {
+	if !n.HasTtl() || n.Ttl == nil || !n.HasLastModifiedDate() {
+		return false
+	}
+	ttlMinutes := n.Ttl.Minutes()
+	if ttlMinutes == 0 {
+		return false
+	}
+	return !now.Before(time.Unix(0, int64(n.AppendAtNs)).Add(time.Duration(ttlMinutes) * time.Minute))
 }
 
 // LookupNeedle returns the needle map size of id without reading its record,
@@ -624,6 +626,12 @@ type VolumeFileScanner interface {
 	VisitNeedle(n *needle.Needle, offset int64, needleHeader, needleBody []byte) error
 }
 
+// A scanner can require a readable body for particular records. Other scans
+// may still use the header to recover or skip a record after a body read error.
+type requiredNeedleBodyScanner interface {
+	RequiresNeedleBody(n *needle.Needle, offset int64) bool
+}
+
 func ScanVolumeFile(dirname string, collection string, id needle.VolumeId,
 	needleMapKind NeedleMapKind,
 	volumeFileScanner VolumeFileScanner) (err error) {
@@ -656,9 +664,10 @@ func ScanVolumeFileFrom(version needle.Version, datBackend backend.BackendStorag
 		if volumeFileScanner.ReadNeedleBody() {
 			// println("needle", n.Id.String(), "offset", offset, "size", n.Size, "rest", rest)
 			if needleBody, err = n.ReadNeedleBody(datBackend, version, offset+NeedleHeaderSize, rest); err != nil {
+				if s, ok := volumeFileScanner.(requiredNeedleBodyScanner); ok && s.RequiresNeedleBody(n, offset) {
+					return fmt.Errorf("read needle %s body in %s at offset %d: %w", n.Id, datBackend.Name(), offset, err)
+				}
 				glog.V(0).Infof("cannot read needle head [%d, %d) body [%d, %d) body length %d: %v", offset, offset+NeedleHeaderSize, offset+NeedleHeaderSize, offset+NeedleHeaderSize+rest, rest, err)
-				// err = fmt.Errorf("cannot read needle body: %v", err)
-				// return
 			}
 		}
 		err := volumeFileScanner.VisitNeedle(n, offset, nh, needleBody)

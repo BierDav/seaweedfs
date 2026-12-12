@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
@@ -86,7 +87,7 @@ func (s *Server) lanceTableIDs(r *http.Request, bucket string, summaries []s3tab
 		if location == "" {
 			location = tableLocation(bucket, summary.Namespace, summary.Name)
 		}
-		deregistered, hasData, err := s.datasetState(r, location)
+		deregistered, hasData, err := s.datasetState(r, location, !includeDeclared)
 		if err != nil {
 			glog.V(2).Infof("lance: cannot read dataset state for %s: %v", location, err)
 			continue
@@ -127,11 +128,9 @@ func (s *Server) handleDeclareTable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	location := strings.TrimSuffix(req.Location, "/")
-	if location == "" {
-		location = tableLocation(bucket, ns, name)
-	} else if err := confineLocation(bucket, location); err != nil {
-		writeError(w, r, http.StatusBadRequest, codeInvalidInput, err.Error())
+	location := tableLocation(bucket, ns, name)
+	if requested := strings.TrimSuffix(strings.TrimSpace(req.Location), "/"); requested != "" && requested != location {
+		writeError(w, r, http.StatusBadRequest, codeInvalidInput, s3tables.ErrClientTableLocation.Error())
 		return
 	}
 
@@ -214,7 +213,7 @@ func (s *Server) describeTable(r *http.Request, parts []string, internal bool) (
 		return "", nil, err
 	}
 	location := table.location
-	deregistered, _, err := s.datasetState(r, location)
+	deregistered, _, err := s.datasetState(r, location, false)
 	if err != nil {
 		return "", nil, err
 	}
@@ -263,7 +262,8 @@ func (s *Server) handleDescribeTable(w http.ResponseWriter, r *http.Request) {
 	}
 	location := table.location
 
-	deregistered, hasData, err := s.datasetState(r, location)
+	checkDeclared := wants(r, "check_declared", req.CheckDeclared)
+	deregistered, hasData, err := s.datasetState(r, location, checkDeclared)
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, codeInternal, err.Error())
 		return
@@ -290,7 +290,7 @@ func (s *Server) handleDescribeTable(w http.ResponseWriter, r *http.Request) {
 	if wants(r, "with_table_uri", req.WithTableURI) {
 		resp.TableURI = location
 	}
-	if wants(r, "check_declared", req.CheckDeclared) {
+	if checkDeclared {
 		onlyDeclared := !hasData
 		resp.IsOnlyDeclared = &onlyDeclared
 	}
@@ -333,7 +333,7 @@ func (s *Server) handleTableExists(w http.ResponseWriter, r *http.Request) {
 		writeStorageError(w, r, err)
 		return
 	}
-	deregistered, _, err := s.datasetState(r, table.location)
+	deregistered, _, err := s.datasetState(r, table.location, false)
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, codeInternal, err.Error())
 		return
@@ -392,7 +392,7 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 	case err == nil:
 		// A deregistered table is absent as far as the spec is concerned, so
 		// registering over it is a re-registration rather than a conflict.
-		deregistered, _, stateErr := s.datasetState(r, existing.location)
+		deregistered, _, stateErr := s.datasetState(r, existing.location, false)
 		if stateErr != nil {
 			writeError(w, r, http.StatusInternalServerError, codeInternal, stateErr.Error())
 			return
@@ -419,13 +419,40 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	default:
+		// an existing record, of any format and even one the caller cannot read, is left to createTable
+		recordErr := s.executeInternal(r, "GetTable", &s3tables.GetTableRequest{
+			TableBucketARN: bucketARN(bucket), Namespace: ns, Name: name,
+		}, &s3tables.GetTableResponse{})
+		if recordErr != nil && !isNotFound(recordErr) {
+			writeStorageError(w, r, recordErr)
+			return
+		}
+		if recordErr != nil {
+			// a register of a new name needs an existing dataset; authorize before probing the location
+			if authErr := s.manager(r).AuthorizeCreateTable(r.Context(), s.filerClient, &s3tables.CreateTableRequest{
+				TableBucketARN: bucketARN(bucket), Namespace: ns, Name: name, Format: s3tables.FormatLance,
+				MetadataLocation: location,
+			}, s3_constants.GetIdentityNameFromContext(r)); authErr != nil {
+				writeStorageError(w, r, authErr)
+				return
+			}
+			versions, lookupErr := s.lookupEntry(r, datasetDir(location), versionsDir)
+			if lookupErr != nil {
+				writeError(w, r, http.StatusInternalServerError, codeInternal, lookupErr.Error())
+				return
+			}
+			if versions == nil || !versions.IsDirectory {
+				writeError(w, r, http.StatusBadRequest, codeInvalidInput, "location holds no Lance dataset (no "+versionsDir+"/): register points a name at an existing dataset")
+				return
+			}
+		}
 		if location, err = s.createTable(r, bucket, ns, name, location); err != nil {
 			writeStorageError(w, r, err)
 			return
 		}
 		// CreateTable also answers for a table the caller cannot read, so
 		// bringing that one back still needs UpdateTable.
-		deregistered, _, stateErr := s.datasetState(r, location)
+		deregistered, _, stateErr := s.datasetState(r, location, false)
 		if stateErr != nil {
 			glog.V(1).Infof("lance: could not check %s for %s: %v", deregisteredMarker, location, stateErr)
 		}
@@ -652,6 +679,7 @@ func (s *Server) createTable(r *http.Request, bucket string, ns []string, name, 
 		// is the dataset root itself.
 		MetadataLocation: location,
 	}
+	r = r.WithContext(s3tables.WithCatalogAssignedLocation(r.Context()))
 	var resp s3tables.CreateTableResponse
 	if err := s.execute(r, "CreateTable", req, &resp); err != nil {
 		return "", err

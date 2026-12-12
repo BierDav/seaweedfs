@@ -41,7 +41,18 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	oldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
 
+	oldPath := oldParent.Child(req.OldName)
+	if req.IsMoved {
+		if err := fs.checkForwardedWrite(ctx, entryRouteKey(oldPath)); err != nil {
+			return nil, err
+		}
+	}
 	if err := fs.filer.CanRename(ctx, oldParent, newParent, req.OldName); err != nil {
+		if err == filer_pb.ErrNotFound && !req.IsMoved && !scopeKeepOnly(ctx) && fs.ownerKeepsOwnStore(entryRouteKey(oldPath)) {
+			if resp, handled, forwardErr := fs.forwardAtomicRenameEntry(ctx, req, oldPath); handled {
+				return resp, forwardErr
+			}
+		}
 		return nil, err
 	}
 
@@ -54,6 +65,20 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err != nil {
 			return false, fmt.Errorf("%s/%s not found: %v", req.OldDirectory, req.OldName, err)
+		}
+		if err := fs.checkScopeWorm(ctx, string(oldParent.Child(req.OldName))); err != nil {
+			return false, err
+		}
+		if err := fs.checkScopeWorm(ctx, string(newParent.Child(req.NewName))); err != nil {
+			return false, err
+		}
+		if oldEntry.IsDirectory() {
+			if err := fs.checkScopeWormDirectory(ctx, string(oldParent.Child(req.OldName))); err != nil {
+				return false, err
+			}
+			if err := fs.checkScopeWormDirectory(ctx, string(newParent.Child(req.NewName))); err != nil {
+				return false, err
+			}
 		}
 
 		// The check runs under the rename path locks, which CreateEntry on the same
@@ -74,8 +99,10 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	if err != nil {
 		return nil, err
 	}
-	fs.finishRename(afterCommitCtx, effects, req.Signatures)
-
+	lastEventTsNs := fs.finishRename(afterCommitCtx, effects, req.Signatures)
+	if req.IsMoved {
+		return &filer_pb.AtomicRenameEntryResponse{TsNs: lastEventTsNs}, nil
+	}
 	return &filer_pb.AtomicRenameEntryResponse{}, nil
 }
 
@@ -86,19 +113,51 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 	oldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
 
+	oldPath := oldParent.Child(req.OldName)
+	if req.IsMoved {
+		if err := fs.checkForwardedWrite(stream.Context(), entryRouteKey(oldPath)); err != nil {
+			return err
+		}
+	}
 	if err := fs.filer.CanRename(stream.Context(), oldParent, newParent, req.OldName); err != nil {
+		// Exclusive and conditional creates land on the write owner, so a
+		// source missing here may only not have replicated yet: the owner
+		// renames it. A scoped rename stays local, since the owner would skip
+		// the scope's checks.
+		if err == filer_pb.ErrNotFound && !req.IsMoved && !scopeKeepOnly(stream.Context()) && fs.ownerKeepsOwnStore(entryRouteKey(oldPath)) {
+			if handled, forwardErr := fs.forwardStreamRenameEntry(req, stream, oldPath); handled {
+				return forwardErr
+			}
+		}
 		return err
 	}
 
 	defer fs.acquireRenamePathLocks("StreamRenameEntry", oldParent.Child(req.OldName), newParent.Child(req.NewName))()
 
 	afterCommitCtx := context.Background()
+	if scopeKeepOnly(stream.Context()) {
+		afterCommitCtx = withScopeKeepOnly(afterCommitCtx)
+	}
 	var held *renameResponseBuffer
 	effects, err := fs.runRenameTransaction(afterCommitCtx, fmt.Sprintf("%s/%s", req.OldDirectory, req.OldName), func(ctx context.Context, effects *renameEffects) (bool, error) {
 		held = nil
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err != nil {
 			return false, fmt.Errorf("%s/%s not found: %v", req.OldDirectory, req.OldName, err)
+		}
+		if err := fs.checkScopeWorm(ctx, string(oldParent.Child(req.OldName))); err != nil {
+			return false, err
+		}
+		if err := fs.checkScopeWorm(ctx, string(newParent.Child(req.NewName))); err != nil {
+			return false, err
+		}
+		if oldEntry.IsDirectory() {
+			if err := fs.checkScopeWormDirectory(ctx, string(oldParent.Child(req.OldName))); err != nil {
+				return false, err
+			}
+			if err := fs.checkScopeWormDirectory(ctx, string(newParent.Child(req.NewName))); err != nil {
+				return false, err
+			}
 		}
 
 		if oldEntry.IsDirectory() {
@@ -137,8 +196,7 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 		return err
 	}
 	if held == nil {
-		fs.finishRename(afterCommitCtx, effects, req.Signatures)
-		return nil
+		return sendForwardedRenameEnd(req, stream, fs.finishRename(afterCommitCtx, effects, req.Signatures))
 	}
 	// Committed. The held responses go out while the rename finishes what the
 	// commit leaves (events, chunk deletions, remote copies): a client that
@@ -146,13 +204,27 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 	// not keep the client waiting for its responses. The call returns, and
 	// gives up the rename's path locks, once both are done.
 	finished := make(chan struct{})
+	var lastEventTsNs int64
 	go func() {
 		defer close(finished)
-		fs.finishRename(afterCommitCtx, effects, req.Signatures)
+		lastEventTsNs = fs.finishRename(afterCommitCtx, effects, req.Signatures)
 	}()
 	err = held.release()
 	<-finished
-	return err
+	if err != nil {
+		return err
+	}
+	return sendForwardedRenameEnd(req, stream, lastEventTsNs)
+}
+
+// sendForwardedRenameEnd ends a forwarded rename's responses with one that
+// carries only the log position of the rename's last event, for the
+// forwarding filer to wait on.
+func sendForwardedRenameEnd(req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, lastEventTsNs int64) error {
+	if !req.IsMoved {
+		return nil
+	}
+	return stream.Send(&filer_pb.StreamRenameEntryResponse{TsNs: lastEventTsNs})
 }
 
 // renameAttempts bounds how often a rename runs its transaction while the
@@ -216,8 +288,9 @@ func retryableRename(oldEntry *filer.Entry, effects *renameEffects) bool {
 	return true
 }
 
-// finishRename does what a committed rename leaves for after its commit.
-func (fs *FilerServer) finishRename(ctx context.Context, effects *renameEffects, signatures []int32) {
+// finishRename does what a committed rename leaves for after its commit and
+// returns the log position of the last event it emitted.
+func (fs *FilerServer) finishRename(ctx context.Context, effects *renameEffects, signatures []int32) int64 {
 	// Chunks from an overwritten rename target are only deletable after the
 	// rename transaction has committed: anything that fails mid-rename (move,
 	// child moves, oldPath delete, CommitTransaction) would otherwise leave
@@ -227,9 +300,11 @@ func (fs *FilerServer) finishRename(ctx context.Context, effects *renameEffects,
 	}
 	fs.finishRemoteCopies(ctx, effects.pendingRemoteCopies)
 	applyRemoteCopies(effects.metadataEvents, effects.pendingRemoteCopies)
+	ctx, eventSink := filer.WithMetadataEventSink(ctx)
 	for _, event := range effects.metadataEvents {
 		event.notify(fs.filer, ctx, signatures)
 	}
+	return eventSink.Last().GetTsNs()
 }
 
 // renameResponseBuffer holds a rename's responses for its client until the
@@ -263,8 +338,8 @@ type metadataEvent struct {
 	oldEntry     *filer.Entry
 	newEntry     *filer.Entry
 	deleteChunks bool
-	// the old entry's remote object is deleted once the rename has committed:
-	// it was copied to the new key, and a rename that fails must not lose it
+	// The old entry's remote object is deleted once the rename has committed:
+	// it was copied to the new key, or belonged to an overwritten target.
 	deleteOldRemote bool
 }
 
@@ -437,7 +512,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 
 	var existingTarget *filer.Entry
 	if !skipTargetLookup {
-		if targetEntry, findErr := fs.filer.FindEntry(ctx, newPath); findErr == nil {
+		if targetEntry, findErr := fs.filer.FindEntryForOverwrite(ctx, newPath); findErr == nil {
 			existingTarget = targetEntry.ShallowClone()
 		} else if findErr != filer_pb.ErrNotFound {
 			return findErr
@@ -493,6 +568,12 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 
 	if existingTarget != nil && !inPlace {
 		targetCtx := filer.WithSuppressedMetadataEvents(ctx)
+		// A remote delete cannot be rolled back with the target's metadata.
+		// The queued target event performs it after commit unless a remote
+		// copy replaces that object (in which case it must be kept).
+		if existingTarget.Remote != nil {
+			targetCtx = filer.WithKeepRemoteObject(targetCtx)
+		}
 		if copiedRemote != nil || deferredCopy {
 			// the copy has replaced or still needs the target's object; keep it
 			targetCtx = filer.WithKeepRemoteObject(targetCtx)
@@ -551,7 +632,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	if inPlace {
 		var createdParents []*filer.Entry
 		fs.filer.StampEntryCommitTsNs(newEntry)
-		replaceErr := fs.filer.ReplaceFileForRename(filer.WithCreatedParents(ctx, &createdParents), newEntry, fs.filer.MaxFilenameLength)
+		replaceErr := fs.filer.ReplaceFileForRename(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, fs.filer.MaxFilenameLength)
 		// as for a create below: a parent the write had to create again
 		// reaches peers through its own event, published before the move
 		for _, parent := range createdParents {
@@ -566,13 +647,13 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 			return filer_pb.ErrEntryNameTooLong
 		}
 		fs.filer.StampEntryCommitTsNs(newEntry)
-		if createErr := fs.filer.Store.InsertEntryKnownAbsent(filer.WithSuppressedMetadataEvents(ctx), newEntry); createErr != nil {
+		if createErr := fs.filer.Store.InsertEntryKnownAbsent(filer.WithSuppressedMetadataEvents(filer.WithMovedLink(ctx)), newEntry); createErr != nil {
 			fs.filer.ReleaseEntryCommitTsNs(newEntry.CommitTsNs)
 			return fmt.Errorf("insert entry %s: %v", newEntry.FullPath, createErr)
 		}
 	} else {
 		var createdParents []*filer.Entry
-		createErr := fs.filer.CreateEntry(filer.WithCreatedParents(ctx, &createdParents), newEntry, nil, false, false, signatures, false, fs.filer.MaxFilenameLength)
+		createErr := fs.filer.CreateEntry(filer.WithCreatedParents(filer.WithMovedLink(ctx), &createdParents), newEntry, nil, false, false, signatures, false, fs.filer.MaxFilenameLength)
 		// Peers replay events into their own store, so a new parent only
 		// reaches them through its own create event, published before the move.
 		for _, parent := range createdParents {
@@ -613,7 +694,9 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 				IsFromOtherCluster: false,
 				Signatures:         nil,
 			},
-			TsNs: time.Now().UnixNano(),
+			// The stamp of the event that covers the move: the wall clock can
+			// trail the log's stamps, and the client versions its cache by them.
+			TsNs: newEntry.CommitTsNs,
 		}); err != nil {
 			return err
 		}
@@ -621,8 +704,9 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 
 	if existingTarget != nil {
 		*metadataEvents = append(*metadataEvents, metadataEvent{
-			oldEntry:     existingTarget,
-			deleteChunks: true,
+			oldEntry:        existingTarget,
+			deleteChunks:    true,
+			deleteOldRemote: existingTarget.Remote != nil && copiedRemote == nil && !deferredCopy,
 		})
 	}
 	*metadataEvents = append(*metadataEvents, metadataEvent{
@@ -672,7 +756,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 				IsFromOtherCluster: false,
 				Signatures:         nil,
 			},
-			TsNs: time.Now().UnixNano(),
+			TsNs: newEntry.CommitTsNs,
 		}); err != nil {
 			return err
 		}

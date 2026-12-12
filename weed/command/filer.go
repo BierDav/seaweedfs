@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/spf13/viper"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
@@ -35,20 +36,53 @@ import (
 )
 
 var (
-	f                  FilerOptions
-	filerStartS3       *bool
-	filerS3Options     S3Options
-	filerStartWebDav   *bool
-	filerWebDavOptions WebDavOption
-	filerStartIam      *bool
-	filerIamOptions    IamOptions
-	filerStartSftp     *bool
-	filerSftpOptions   SftpOptions
+	f                      FilerOptions
+	filerStartS3           *bool
+	filerS3Options         S3Options
+	filerStartS3MqBroker   *bool
+	filerS3MqBrokerOptions MessageQueueBrokerOptions
+	filerStartWebDav       *bool
+	filerWebDavOptions     WebDavOption
+	filerStartIam          *bool
+	filerIamOptions        IamOptions
+	filerStartSftp         *bool
+	filerSftpOptions       SftpOptions
 )
+
+// filerRunsMqBrokerBesideS3 reports whether weed filer starts a broker with
+// its S3 gateway; the filer has no other broker to collide with.
+func filerRunsMqBrokerBesideS3(brokerFlagPassed bool) bool {
+	return *filerStartS3 && wantsMqBrokerBesideS3("s3.mq.broker", *filerStartS3MqBroker, brokerFlagPassed)
+}
+
+// filerPortsBesideS3 lists the ports of the filer and the other servers weed
+// filer starts with its gateway, derived gRPC ports included.
+func filerPortsBesideS3() []int {
+	ports := append([]int{*f.metricsHttpPort}, withGrpc(f.port, f.portGrpc)...)
+	if *f.debug {
+		ports = append(ports, *f.debugPort)
+	}
+	if *f.publicPort != 0 {
+		ports = append(ports, *f.publicPort)
+	}
+	if *filerStartWebDav {
+		ports = append(ports, *filerWebDavOptions.port)
+	}
+	if *filerStartIam {
+		ports = append(ports, *filerIamOptions.port)
+	}
+	if *filerStartSftp {
+		ports = append(ports, *filerSftpOptions.port)
+	}
+	return ports
+}
 
 // allowUntrustedRemoteEndpointsUsage documents the flag shared by the filer and
 // S3 gateway, whose remote-mount read paths dial the mounted endpoint directly.
 const allowUntrustedRemoteEndpointsUsage = "if true, a read of a remote-only entry accepts arbitrary remote S3 endpoints including loopback / link-local hosts. Default rejects internal / metadata endpoints."
+
+// filerDigestUsage documents -digest, shared by weed filer, server and mini.
+const filerDigestUsage = "[md5|sha256] hash behind ETags, chunk digests and hashed store keys; S3, mount, WebDAV, SFTP and the other clients of this filer use it too. Empty follows GODEBUG: sha256 under fips140=only, md5 otherwise; fips140=only refuses md5. Set it when the store is created and keep it: a store holds one kind of digest, and switching means copying the metadata into a new store with fs.meta.save and fs.meta.load."
 
 // iamSelfServiceRequiresGrantUsage documents the flag shared by every command
 // that runs the embedded IAM API.
@@ -116,6 +150,7 @@ type FilerOptions struct {
 	tusMaxSizeMB              *int
 	tusSessionExpiry          *time.Duration
 	s3ConfigFile              *string // optional path to static S3 identity config
+	digest                    *string
 
 	allowUntrustedRemoteEndpoints *bool
 	remoteCacheEvictThreshold     *float64
@@ -162,7 +197,7 @@ func init() {
 	f.defaultLevelDbDirectory = cmdFiler.Flag.String("defaultStoreDir", ".", "if filer.toml is empty, use an embedded filer store in the directory")
 	f.concurrentUploadLimitMB = cmdFiler.Flag.Int("concurrentUploadLimitMB", 0, "limit total concurrent upload size, 0 means unlimited")
 	f.concurrentFileUploadLimit = cmdFiler.Flag.Int("concurrentFileUploadLimit", 0, "limit number of concurrent file uploads, 0 means unlimited")
-	f.inflightUploadDataTimeout = cmdFiler.Flag.Duration("inflightUploadDataTimeout", 60*time.Second, "how long an upload waits for a slot under the concurrent upload limits before it is rejected with 429, 0 means no limit")
+	f.inflightUploadDataTimeout = cmdFiler.Flag.Duration("inflightUploadDataTimeout", 60*time.Second, "how long an upload waits for a slot under the concurrent upload limits before it is rejected with 503 and Retry-After, 0 means no limit")
 	f.debug = cmdFiler.Flag.Bool("debug", false, "serves runtime profiling data, e.g., http://localhost:<debug.port>/debug/pprof/goroutine?debug=2")
 	f.debugPort = cmdFiler.Flag.Int("debug.port", 6060, "http port for debugging")
 	f.localSocket = cmdFiler.Flag.String("localSocket", "", "default to /tmp/seaweedfs-filer-<port>.sock")
@@ -176,6 +211,7 @@ func init() {
 	f.tusSessionExpiry = cmdFiler.Flag.Duration("tusSessionExpiry", 24*time.Hour, "incomplete TUS upload sessions are cleaned up after this duration, e.g. \"48h\", \"7h30m\"")
 	f.allowUntrustedRemoteEndpoints = cmdFiler.Flag.Bool("allowUntrustedRemoteEndpoints", false, allowUntrustedRemoteEndpointsUsage)
 	f.remoteCacheEvictThreshold = cmdFiler.Flag.Float64("remoteCacheEvictThreshold", 0.9, "evict remote-cached objects (oldest first) when any volume disk exceeds this usage fraction; 0 disables")
+	f.digest = cmdFiler.Flag.String("digest", "", filerDigestUsage)
 
 	// start s3 on filer
 	filerStartS3 = cmdFiler.Flag.Bool("s3", false, "whether to start S3 gateway")
@@ -219,6 +255,8 @@ func init() {
 	filerS3Options.unreachableOwnerTTL = cmdFiler.Flag.Duration("s3.unreachableOwnerTTL", defaultS3UnreachableOwnerTTL, s3UnreachableOwnerTTLUsage)
 	filerS3Options.volumeLookupTimeout = cmdFiler.Flag.Duration("s3.volumeLookupTimeout", defaultS3VolumeLookupTimeout, s3VolumeLookupTimeoutUsage)
 	filerS3Options.preStopSeconds = cmdFiler.Flag.Int("s3.preStopSeconds", 0, s3PreStopSecondsUsage)
+	filerStartS3MqBroker = cmdFiler.Flag.Bool("s3.mq.broker", false, mqBrokerBesideS3Usage)
+	filerS3MqBrokerOptions.port = cmdFiler.Flag.Int("s3.mq.broker.port", defaultMqBrokerPort, "message queue broker gRPC listen port")
 
 	// start webdav on filer
 	filerStartWebDav = cmdFiler.Flag.Bool("webdav", false, "whether to start webdav gateway")
@@ -275,6 +313,10 @@ func filerLongDesc() string {
 	If the "filer.toml" is not found, an embedded filer store will be created under "-defaultStoreDir".
 
 	The example filer.toml configuration file can be generated by "weed scaffold -config=filer"
+
+	With -s3, and grpc.msg_broker cert and key in security.toml, a message queue broker
+	runs beside the S3 gateway on -s3.mq.broker.port; use -s3.mq.broker=false to leave it
+	out, or -s3.mq.broker=true to run it without TLS.
 
 Supported Filer Stores:
 `
@@ -340,8 +382,21 @@ func runFiler(cmd *Command, args []string) bool {
 		if *filerS3Options.metricsHttpIp == "" {
 			*filerS3Options.metricsHttpIp = *filerS3Options.bindIp
 		}
+		filerS3Options.mqBroker = nil
+		if filerRunsMqBrokerBesideS3(isFlagExplicitlySet(cmdFiler, "s3.mq.broker")) {
+			filerS3Options.mqBroker = &filerS3MqBrokerOptions
+			if err := filerS3Options.checkMqBrokerPort("s3.mq.broker.port", isFlagExplicitlySet(cmdFiler, "s3.mq.broker.port"), filerPortsBesideS3()...); err != nil {
+				glog.Fatalf("%v", err)
+			}
+		}
 		go func(delay time.Duration) {
 			time.Sleep(delay * time.Second)
+			// By now startFiler has filled an empty -ip.bind, which the gateway
+			// and its broker both bind.
+			if b := filerS3Options.mqBroker; b != nil {
+				filerS3Options.brokerBeside(b)
+				b.dataCenter, b.rack = f.dataCenter, f.rack
+			}
 			filerS3Options.startS3Server()
 		}(startDelay)
 		startDelay++
@@ -393,6 +448,7 @@ func runFiler(cmd *Command, args []string) bool {
 }
 
 func (fo *FilerOptions) startFiler() {
+	applyFilerDigest(*fo.digest)
 
 	defaultMux := http.NewServeMux()
 	publicVolumeMux := defaultMux
@@ -529,7 +585,10 @@ func (fo *FilerOptions) startFiler() {
 	if err != nil {
 		glog.Fatalf("failed to listen on grpc port %d: %v", grpcPort, err)
 	}
-	grpcS := pb.NewGrpcServer(security.LoadServerTLS(util.GetViper(), "grpc.filer"))
+	grpcTLSOption, grpcTLSReloadOption := security.LoadServerTLS(util.GetViper(), "grpc.filer")
+	grpcOptions := append([]grpc.ServerOption{grpcTLSOption, grpcTLSReloadOption}, weed_server.FilerGrpcMetricsServerOptions()...)
+	grpcOptions = append(grpcOptions, fs.GrpcScopeServerOptions()...)
+	grpcS := pb.NewGrpcServer(grpcOptions...)
 	filer_pb.RegisterSeaweedFilerServer(grpcS, fs)
 
 	// IAM RPCs require a Bearer token signed with jwt.filer_signing.key when it
@@ -638,7 +697,7 @@ func (fo *FilerOptions) startFiler() {
 		}
 		httpS := newHttpServer(defaultHandler, tlsConfig)
 		httpServers = append(httpServers, httpS)
-		shutdown := newFilerShutdown(fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
+		shutdown := newFilerShutdown(fs.FlushMetadataLog, fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
 
 		grace.OnInterrupt(shutdown)
 
@@ -667,7 +726,7 @@ func (fo *FilerOptions) startFiler() {
 		}
 		httpS := newHttpServer(defaultHandler, nil)
 		httpServers = append(httpServers, httpS)
-		shutdown := newFilerShutdown(fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
+		shutdown := newFilerShutdown(fs.FlushMetadataLog, fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
 
 		grace.OnInterrupt(shutdown)
 
@@ -687,13 +746,17 @@ func (fo *FilerOptions) startFiler() {
 }
 
 // newFilerShutdown joins shutdown callers while gRPC and HTTP drain concurrently.
+// It starts persisting the metadata log at once: the steps below can outlast
+// the termination grace period, and a kill before the final flush would drop
+// every event since the last periodic one from all aggregated streams.
 // The filer leaves the lock ring first: peers and S3 gateways route keys to it
 // until the ring changes, and would hit refused connections once gRPC stops.
 // Then it ends its metadata subscriptions, so gRPC GracefulStop does not wait
 // out its timeout on streams whose subscribers sit in this same process.
-func newFilerShutdown(leaveLockRing, stopSubscriptions, stopGrpc, shutdownFiler func(), httpServers ...*http.Server) func() {
+func newFilerShutdown(flushMetadataLog, leaveLockRing, stopSubscriptions, stopGrpc, shutdownFiler func(), httpServers ...*http.Server) func() {
 	drain := newGracefulShutdown(stopGrpc, shutdownFiler, httpServers...)
 	return sync.OnceFunc(func() {
+		go flushMetadataLog()
 		leaveLockRing()
 		stopSubscriptions()
 		drain()

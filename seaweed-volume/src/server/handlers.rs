@@ -64,7 +64,10 @@ struct InflightGuard<'a> {
 
 impl<'a> Drop for InflightGuard<'a> {
     fn drop(&mut self) {
-        let new_val = self.counter.fetch_sub(self.bytes, Ordering::Relaxed) - self.bytes;
+        let new_val = self
+            .counter
+            .fetch_sub(self.bytes, Ordering::Relaxed)
+            .wrapping_sub(self.bytes);
         self.metric.set(new_val);
         self.notify.notify_waiters();
     }
@@ -574,12 +577,13 @@ async fn master_lookup_once(
 
 /// Look up volume locations over the master's gRPC port, like Go's
 /// operation.LookupVolumeIds: the master's HTTP port need not speak the
-/// `[https.client]` scheme.
+/// `[https.client]` scheme. Also returns the master's min_writable_copies
+/// (0 unless the volume was grown degraded).
 async fn lookup_volume(
     tls: Option<&OutgoingGrpcTlsConfig>,
     master_url: &str,
     volume_id: u32,
-) -> Result<Vec<VolumeLocation>, String> {
+) -> Result<(Vec<VolumeLocation>, u32), String> {
     let grpc_addr = parse_grpc_address(master_url)?;
     let cached = MASTER_LOOKUP_CHANNEL
         .lock()
@@ -615,15 +619,17 @@ async fn lookup_volume(
         }
     };
     let mut locations = Vec::new();
+    let mut min_writable_copies = 0;
     for found in resp.volume_id_locations {
         // Mirror Go: a per-volume error in an answered lookup (e.g. a missing
         // volume) means "no locations"; only a failed call is an error.
         if !found.error.is_empty() {
             tracing::debug!("volume {} lookup: {}", volume_id, found.error);
         }
+        min_writable_copies = min_writable_copies.max(found.min_writable_copies);
         locations.extend(found.locations.into_iter().map(VolumeLocation::from));
     }
-    Ok(locations)
+    Ok((locations, min_writable_copies))
 }
 
 fn grpc_address_for_location(location: &VolumeLocation) -> Result<String, String> {
@@ -675,7 +681,7 @@ async fn batch_delete_file_ids(
         let locations = if let Some(locations) = lookup_cache.get(&volume_id) {
             locations.clone()
         } else {
-            let locations = lookup_volume(
+            let (locations, _) = lookup_volume(
                 state.outgoing_grpc_tls.as_ref(),
                 &state.current_master().await,
                 volume_id,
@@ -716,6 +722,7 @@ async fn batch_delete_file_ids(
                 file_ids: batch.clone(),
                 skip_cookie_check: true,
                 fsync: false,
+                skip_replica_check: false,
             })
             .await
             .map_err(|e| format!("batch delete {}: {}", grpc_addr, e))?
@@ -737,16 +744,60 @@ async fn batch_delete_file_ids(
     Ok(())
 }
 
+/// Mirrors Go's checkDeleteReplicas: refuses a delete the master cannot route
+/// to every replica, as the HTTP delete path does, so an offline replica does
+/// not keep the needle once it returns.
+pub(crate) async fn check_delete_replicas(
+    state: &VolumeServerState,
+    vid: u32,
+) -> Result<(), String> {
+    let copy_count = {
+        let store = state.store.read().unwrap();
+        match store.find_volume(VolumeId(vid)) {
+            Some((_, v)) => v.super_block().replica_placement.get_copy_count() as u32,
+            None => return Ok(()),
+        }
+    };
+    if copy_count <= 1 {
+        return Ok(());
+    }
+    let (locations, min_writable_copies) = lookup_volume(
+        state.outgoing_grpc_tls.as_ref(),
+        &state.current_master().await,
+        vid,
+    )
+    .await
+    .map_err(|e| format!("replicating lookup failed for {}: {}", vid, e))?;
+    let copy_count = match min_writable_copies {
+        n if n > 0 && n < copy_count => n,
+        _ => copy_count,
+    };
+    let deletable = locations
+        .iter()
+        .filter(|loc| !loc.read_only || loc.read_only_can_delete)
+        .count();
+    if deletable < copy_count as usize {
+        return Err(format!(
+            "replication locations [{}] is less than volume {} replication copy count [{}]",
+            deletable, vid, copy_count
+        ));
+    }
+    Ok(())
+}
+
 /// `query` with the fields named in `overrides` replaced by their values.
-fn override_query_fields(query: &str, overrides: &[(&str, String)]) -> Result<String, String> {
+fn override_query_fields(
+    query: &str,
+    overrides: &[(&str, String)],
+    removed: &[&str],
+) -> Result<String, String> {
     let mut fields = Vec::new();
     for field in query.split('&').filter(|field| !field.is_empty()) {
         let decoded: Vec<(String, String)> = serde_urlencoded::from_str(field)
             .map_err(|e| format!("parse replication query: {e}"))?;
-        if !decoded
-            .iter()
-            .any(|(name, _)| overrides.iter().any(|(o, _)| o == name))
-        {
+        if !decoded.iter().any(|(name, _)| {
+            overrides.iter().any(|(o, _)| o == name) || removed.contains(&name.as_str())
+        }) {
             fields.push(field);
         }
     }
@@ -777,6 +828,41 @@ fn replica_request_timeout(body_len: usize) -> std::time::Duration {
         )
 }
 
+/// How a pooled connection the peer has closed fails a request, depending on
+/// when its close reached this side. Mirrors Go's inner resend in
+/// `upload_content`.
+fn is_stale_connection_error(err: &reqwest::Error) -> bool {
+    let mut source = std::error::Error::source(err);
+    while let Some(e) = source {
+        if let Some(io) = e.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            )
+        {
+            return true;
+        }
+        source = e.source();
+    }
+    false
+}
+
+/// Sends a replica forward, once more on a new connection when the first
+/// attempt rode a pooled connection the peer had closed.
+async fn send_replica_request(
+    request: reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::Response> {
+    let resend = request.try_clone();
+    let sent = request.send().await;
+    match resend {
+        Some(resend) if sent.as_ref().is_err_and(is_stale_connection_error) => {
+            tracing::debug!("resend replica request: {:?}", sent.err());
+            resend.send().await
+        }
+        _ => sent,
+    }
+}
+
 fn replica_request(
     client: &reqwest::Client,
     method: axum::http::Method,
@@ -788,6 +874,29 @@ fn replica_request(
         .timeout(replica_request_timeout(body_len))
 }
 
+/// The key and file id a write signs each replica forward's JWT with. Reading
+/// the body can outlast the incoming JWT, so every forward gets a fresh one for
+/// the file id the request was already authorized for. Mirrors Go's
+/// `VolumeServer.replicaJwt`.
+struct ReplicaJwt {
+    signing_key: crate::security::SigningKey,
+    expires_after_sec: i64,
+    file_id: String,
+}
+
+/// `query` without its `jwt` fields, which replicas read before the
+/// Authorization header (Go's `GetJwt` decodes the name first).
+fn without_query_jwt(query: &str) -> String {
+    query
+        .split('&')
+        .filter(|field| {
+            !serde_urlencoded::from_str::<Vec<(String, String)>>(field)
+                .is_ok_and(|decoded| decoded.iter().any(|(name, _)| name == "jwt"))
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 /// Helper to synchronously replicate a request to peer volume servers.
 async fn do_replicated_request(
     state: &VolumeServerState,
@@ -797,8 +906,9 @@ async fn do_replicated_request(
     query: &str,
     headers: &axum::http::HeaderMap,
     body: Option<bytes::Bytes>,
+    replica_jwt: Option<&ReplicaJwt>,
 ) -> Result<(), String> {
-    let locations = lookup_volume(
+    let (locations, min_writable_copies) = lookup_volume(
         state.outgoing_grpc_tls.as_ref(),
         &state.current_master().await,
         vid,
@@ -809,8 +919,14 @@ async fn do_replicated_request(
     let copy_count = {
         let store = state.store.read().unwrap();
         store.find_volume(VolumeId(vid)).map_or(1, |(_, v)| {
-            v.super_block().replica_placement.get_copy_count()
+            v.super_block().replica_placement.get_copy_count() as u32
         })
+    };
+    // A degraded volume is writable with fewer copies, like Go's
+    // getRemoteReplications.
+    let copy_count = match min_writable_copies {
+        n if n > 0 && n < copy_count => n,
+        _ => copy_count,
     };
     let allow_delete = method == axum::http::Method::DELETE;
     let eligible_locations: Vec<_> = locations
@@ -848,7 +964,7 @@ async fn do_replicated_request(
         return Ok(());
     }
 
-    let new_query = override_query_fields(query, &[("type", "replicate".to_string())])?;
+    let new_query = override_query_fields(query, &[("type", "replicate".to_string())], &["src"])?;
 
     let mut futures = Vec::new();
     for loc in remote_locations {
@@ -874,7 +990,15 @@ async fn do_replicated_request(
         if let Some(md5) = headers.get("Content-MD5") {
             req_builder = req_builder.header("Content-MD5", md5);
         }
-        if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) {
+        if let Some(crc) = headers.get(CONTENT_CRC32C_HEADER) {
+            req_builder = req_builder.header(CONTENT_CRC32C_HEADER, crc);
+        }
+        if let Some(jwt) = replica_jwt {
+            let token =
+                crate::security::gen_jwt(&jwt.signing_key, jwt.expires_after_sec, &jwt.file_id)
+                    .map_err(|e| format!("sign replica jwt: {}", e))?;
+            req_builder = req_builder.bearer_auth(token);
+        } else if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) {
             req_builder = req_builder.header(axum::http::header::AUTHORIZATION, auth);
         }
         for (name, value) in headers
@@ -889,7 +1013,7 @@ async fn do_replicated_request(
         }
 
         futures.push(async move {
-            match req_builder.send().await {
+            match send_replica_request(req_builder).await {
                 Ok(r)
                     if r.status().is_success()
                         || (allow_delete && r.status() == StatusCode::NOT_FOUND) =>
@@ -971,7 +1095,7 @@ async fn proxy_or_redirect_to_target(
     )
     .await
     {
-        Ok(locs) => locs,
+        Ok((locs, _)) => locs,
         Err(e) => {
             tracing::warn!("volume lookup failed for {}: {}", vid.0, e);
             // Go: master lookup failure is 500 in proxy mode, 404 for redirect
@@ -2792,6 +2916,68 @@ fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
+/// Bounds how long a client write waits for upload budget, whatever
+/// -inflightUploadDataTimeout says; Go's volumeClientUploadWaitCap. It stays
+/// below the uploading gateway's 10s body deadline floor, so the client gets
+/// a 503 before its deadline cuts the request off as a stall.
+const VOLUME_CLIENT_UPLOAD_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a client write waits for upload budget: the configured timeout,
+/// at most VOLUME_CLIENT_UPLOAD_WAIT_CAP (also when the timeout is 0).
+fn client_upload_wait(configured: std::time::Duration) -> std::time::Duration {
+    if configured.is_zero() {
+        return VOLUME_CLIENT_UPLOAD_WAIT_CAP;
+    }
+    configured.min(VOLUME_CLIENT_UPLOAD_WAIT_CAP)
+}
+
+/// Go's util.UploadAdmits: a limit of 0 admits, an idle server admits any
+/// single upload, otherwise in_flight + size must stay within limit.
+fn upload_admits(in_flight: i64, size: i64, limit: i64) -> bool {
+    limit == 0 || in_flight == 0 || in_flight.saturating_add(size) <= limit
+}
+
+/// Go's VolumeServer.uploadCharge: a known length is charged as-is; an
+/// unknown one (chunked transfer) counts as one file, at most half the limit
+/// and at least 1 byte, so it is still admitted while half the budget is in use.
+fn upload_charge(content_length: Option<u64>, file_size_limit: i64, limit: i64) -> i64 {
+    if let Some(len) = content_length {
+        return i64::try_from(len).unwrap_or(i64::MAX);
+    }
+    let half = (limit / 2).max(1);
+    match (file_size_limit > 0, limit > 0) {
+        (true, true) => file_size_limit.min(half),
+        (true, false) => file_size_limit,
+        (false, true) => half,
+        (false, false) => 0,
+    }
+}
+
+/// The 503 for an upload that gets no budget. Go's uploadRejectCloseThreshold:
+/// a large or unknown-length HTTP/1 body is cheaper to drop with the
+/// connection than to drain.
+fn upload_limit_exceeded(
+    query: &str,
+    version: axum::http::Version,
+    declared_length: Option<u64>,
+) -> Response {
+    let mut response = json_error_with_query(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "upload limit exceeded",
+        Some(query),
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    if version < axum::http::Version::HTTP_2 && declared_length.is_none_or(|len| len > 256 << 10) {
+        response.headers_mut().insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("close"),
+        );
+    }
+    response
+}
+
 /// Store an uploaded needle on the local volume — durable (fsync) uploads
 /// through the per-volume write queue, the rest synchronously — and then
 /// replicate it if the volume's placement calls for more copies.
@@ -2829,9 +3015,14 @@ pub async fn post_handler(
     // JWT check for writes
     let file_id = extract_file_id(&path);
     let token = extract_jwt(&headers, request.uri());
-    let expired_jwt = {
+    let (expired_jwt, replica_jwt) = {
         let guard = state.guard.read().unwrap();
-        match guard.check_jwt_for_file(token.as_deref(), &file_id, true) {
+        let replica_jwt = (!guard.signing_key.is_empty()).then(|| ReplicaJwt {
+            signing_key: guard.signing_key.clone(),
+            expires_after_sec: guard.expires_after_sec,
+            file_id: file_id.clone(),
+        });
+        let expired_jwt = match guard.check_jwt_for_file(token.as_deref(), &file_id, true) {
             Ok(()) => None,
             Err(_) => Some(
                 is_multipart_form_data(&headers)
@@ -2844,7 +3035,8 @@ pub async fn post_handler(
                         )
                     }),
             ),
-        }
+        };
+        (expired_jwt, replica_jwt)
     };
     if let Some(expired_jwt) = expired_jwt {
         let mut response =
@@ -2863,60 +3055,79 @@ pub async fn post_handler(
         .iter()
         .find(|(name, _)| name == "type")
         .is_some_and(|(_, value)| value == "replicate");
-    let content_length = headers
+    // Go's operation.IsReplicaForward: a gateway's fan-out write to each
+    // holder (src=client) is client traffic, not a primary-to-replica forward.
+    let is_replica_forward = is_replicate
+        && !query_fields
+            .iter()
+            .find(|(name, _)| name == "src")
+            .is_some_and(|(_, value)| value == "client");
+    let limit = state.concurrent_upload_limit;
+    let declared_length = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0);
-
-    if !is_replicate && state.concurrent_upload_limit > 0 {
-        // Wait for inflight bytes to drop below limit, or timeout
-        let timeout = if state.inflight_upload_data_timeout.is_zero() {
-            std::time::Duration::from_secs(2)
-        } else {
-            state.inflight_upload_data_timeout
-        };
-        let deadline = tokio::time::Instant::now() + timeout;
-
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| http_body::Body::size_hint(request.body()).exact());
+    let charged = upload_charge(declared_length, state.file_size_limit_bytes, limit);
+    if !is_replica_forward && limit > 0 {
+        let deadline =
+            tokio::time::Instant::now() + client_upload_wait(state.inflight_upload_data_timeout);
+        let mut waited = false;
         loop {
-            let current = state.inflight_upload_bytes.load(Ordering::Relaxed);
-            if current <= state.concurrent_upload_limit {
+            // Created before the check, so a release in between still wakes it.
+            let notified = state.upload_notify.notified();
+            // try_update needs 1.95; rust-version is 1.91.1.
+            #[allow(deprecated)]
+            let admitted = state.inflight_upload_bytes.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |in_flight| {
+                    if upload_admits(in_flight, charged, limit) {
+                        in_flight.checked_add(charged)
+                    } else {
+                        None
+                    }
+                },
+            );
+            if let Ok(prev) = admitted {
+                metrics::INFLIGHT_UPLOAD_SIZE.set(prev + charged);
                 break;
             }
-            // Go increments UploadLimitCond on every loop iteration (L184),
-            // not just on timeout.
-            metrics::HANDLER_COUNTER
-                .with_label_values(&[metrics::UPLOAD_LIMIT_COND])
-                .inc();
-            // Wait for notification or timeout
-            if tokio::time::timeout_at(deadline, state.upload_notify.notified())
-                .await
-                .is_err()
-            {
-                return json_error_with_query(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "upload limit exceeded",
-                    Some(&query),
-                );
+            if !waited {
+                waited = true;
+                metrics::HANDLER_COUNTER
+                    .with_label_values(&[metrics::UPLOAD_LIMIT_COND])
+                    .inc();
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return upload_limit_exceeded(&query, request.version(), declared_length);
             }
         }
+    } else if limit > 0 {
+        // A forward the primary already accepted must reach its replicas, so
+        // it is refused only when the counter cannot hold its size.
+        #[allow(deprecated)]
+        let reserved = state.inflight_upload_bytes.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |in_flight| in_flight.checked_add(charged),
+        );
+        match reserved {
+            Ok(prev) => metrics::INFLIGHT_UPLOAD_SIZE.set(prev + charged),
+            Err(_) => return upload_limit_exceeded(&query, request.version(), declared_length),
+        }
+    } else {
         let new_val = state
             .inflight_upload_bytes
-            .fetch_add(content_length, Ordering::Relaxed)
-            + content_length;
+            .fetch_add(charged, Ordering::Relaxed)
+            .wrapping_add(charged);
         metrics::INFLIGHT_UPLOAD_SIZE.set(new_val);
     }
-
-    // RAII guard to release upload throttle on any exit path
-    let _upload_guard = if !is_replicate && state.concurrent_upload_limit > 0 {
-        Some(InflightGuard {
-            counter: &state.inflight_upload_bytes,
-            bytes: content_length,
-            notify: &state.upload_notify,
-            metric: &metrics::INFLIGHT_UPLOAD_SIZE,
-        })
-    } else {
-        None
+    let _upload_guard = InflightGuard {
+        counter: &state.inflight_upload_bytes,
+        bytes: charged,
+        notify: &state.upload_notify,
+        metric: &metrics::INFLIGHT_UPLOAD_SIZE,
     };
 
     let content_type_str = headers
@@ -2941,6 +3152,11 @@ pub async fn post_handler(
         .get("Content-MD5")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    // Go reads it with r.Header.Get, where an empty value means none.
+    let content_crc32c = headers
+        .get(CONTENT_CRC32C_HEADER)
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+        .filter(|s| !s.is_empty());
 
     // Read body, bounded by the configured file-size limit so a single upload
     // cannot buffer unbounded memory and OOM-kill the server (mirrors Go's
@@ -2997,7 +3213,8 @@ pub async fn post_handler(
         );
 
         let mut file_data: Option<Vec<u8>> = None;
-        let mut first_part_data: Option<Vec<u8>> = None;
+        let mut first_part: Option<(Vec<u8>, Option<String>, Option<String>, Option<String>)> =
+            None;
         let mut file_name: Option<String> = None;
         let mut file_content_type: Option<String> = None;
         let mut file_content_encoding: Option<String> = None;
@@ -3006,7 +3223,7 @@ pub async fn post_handler(
 
         while let Ok(Some(field)) = multipart.next_field().await {
             let field_name = field.name().map(|s| s.to_string());
-            let fname = field.file_name().map(clean_windows_path_base);
+            let fname = part_file_name(&field).map(|name| clean_windows_path_base(&name));
             let field_headers = field.headers().clone();
             let fct = field_headers
                 .get(header::CONTENT_TYPE)
@@ -3025,9 +3242,9 @@ pub async fn post_handler(
             if let Ok(data) = field.bytes().await {
                 // Go reads the first part's data unconditionally, then looks for
                 // a part with a filename. If no part has a filename, Go uses the
-                // first part's data (with empty filename).
-                if first_part_data.is_none() {
-                    first_part_data = Some(data.to_vec());
+                // first part's data (with empty filename) and headers.
+                if first_part.is_none() {
+                    first_part = Some((data.to_vec(), fct.clone(), fce.clone(), fmd5.clone()));
                 }
                 if file_data.is_none() && fname.is_some() {
                     // Found a file field — use this part's data
@@ -3053,9 +3270,16 @@ pub async fn post_handler(
                 file_content_md5,
                 form_fields,
             )
-        } else if let Some(data) = first_part_data {
+        } else if let Some((data, content_type, content_encoding, content_md5)) = first_part {
             // No file field found, use first part's data (matching Go behavior)
-            (data, String::new(), None, None, None, form_fields)
+            (
+                data,
+                String::new(),
+                content_type,
+                content_encoding,
+                content_md5,
+                form_fields,
+            )
         } else {
             // No parts at all
             (Vec::new(), String::new(), None, None, None, form_fields)
@@ -3128,12 +3352,14 @@ pub async fn post_handler(
     let original_data_size = uncompressed_data.len() as u32;
 
     // Only compute and validate Content-MD5 when the client provided one
-    // (Go only computes MD5 when Content-MD5 header/field is present)
+    // (Go only computes MD5 when Content-MD5 header/field is present).
+    // Under fips.mode strict no MD5 is computed: the client's value is kept
+    // unchecked, as Go does under GODEBUG=fips140=only.
     let content_md5 = content_md5.or(parsed_content_md5);
-    let original_content_md5 = if content_md5.is_some() {
-        Some(compute_md5_base64(&uncompressed_data))
-    } else {
-        None
+    let original_content_md5 = match &content_md5 {
+        Some(expected) if strict_fips_mode() => Some(expected.clone()),
+        Some(_) => Some(compute_md5_base64(&uncompressed_data)),
+        None => None,
     };
     if let (Some(expected_md5), Some(actual_md5)) = (&content_md5, &original_content_md5)
         && expected_md5 != actual_md5
@@ -3146,6 +3372,12 @@ pub async fn post_handler(
             ),
             Some(&query),
         );
+    }
+    // Go checks the CRC32C after Content-MD5, over the same bytes.
+    if let Some(expected_crc32c) = &content_crc32c
+        && let Err(msg) = check_content_crc32c(expected_crc32c, &uncompressed_data)
+    {
+        return json_error_with_query(StatusCode::BAD_REQUEST, msg, Some(&query));
     }
 
     let now = std::time::SystemTime::now()
@@ -3356,13 +3588,25 @@ pub async fn post_handler(
             .is_some_and(|(_, v)| v.super_block().replica_placement.get_copy_count() > 1)
     };
 
+    // A local volume that already refuses writes is refused before the
+    // fan-out, so no replica keeps a needle nothing references.
+    let local_refusal = if needs_replication {
+        let vol = state.store.read().unwrap().writable_volume(vid);
+        vol.and_then(|v| v.check_writable()).err()
+    } else {
+        None
+    };
+
     // The fan-out runs concurrently with the local needle write, like Go's
     // ReplicatedWrite: replicas get the stored bytes with their compression
     // state, so they keep it instead of re-deriving it. The ack waits for both.
-    let replication = if needs_replication {
+    let replication = if needs_replication && local_refusal.is_none() {
         let state_clone = state.clone();
         let path_clone = path.clone();
-        let query_clone = query.clone();
+        let query_clone = match replica_jwt {
+            Some(_) => without_query_jwt(&query),
+            None => query.clone(),
+        };
         let mut overrides = vec![("ts", n.last_modified.to_string())];
         if let Some(t) = ttl.filter(|t| !t.is_empty()) {
             overrides.push(("ttl", t.to_string()));
@@ -3376,6 +3620,21 @@ pub async fn post_handler(
         let mut replica_headers = HeaderMap::new();
         if let Some(auth) = headers.get(header::AUTHORIZATION) {
             replica_headers.insert(header::AUTHORIZATION, auth.clone());
+        }
+        // Go's replicaContentCrc32c: once the orientation fix rewrote the
+        // bytes, the replica checks their CRC32C instead of the client's.
+        let replica_crc32c = content_crc32c.as_ref().and_then(|crc| {
+            if !body_rewritten {
+                Some(crc.clone())
+            } else if n.is_compressed() {
+                None
+            } else {
+                Some(encode_content_crc32c(crc32c::crc32c(&n.data)))
+            }
+        });
+        if let Some(value) = replica_crc32c.and_then(|crc| header::HeaderValue::from_str(&crc).ok())
+        {
+            replica_headers.insert(CONTENT_CRC32C_HEADER, value);
         }
         if n.has_pairs() {
             for (key, value) in &pair_map {
@@ -3403,9 +3662,10 @@ pub async fn post_handler(
                 vid.0,
                 Method::POST,
                 &path_clone,
-                &override_query_fields(&query_clone, &overrides)?,
+                &override_query_fields(&query_clone, &overrides, &[])?,
                 &replica_headers,
                 Some(replica_body),
+                replica_jwt.as_ref(),
             )
             .await
         }))
@@ -3413,12 +3673,14 @@ pub async fn post_handler(
         None
     };
 
-    let (write_result, refused_before_append) =
-        match write_upload_needle(&state, vid, n, fsync).await {
+    let (write_result, refused_before_append) = match local_refusal {
+        Some(refused) => (Err(refused), true),
+        None => match write_upload_needle(&state, vid, n, fsync).await {
             Ok(Ok(written)) => (Ok(written), false),
             Ok(Err(refused)) => (Err(refused), true),
             Err(error) => (Err(error), false),
-        };
+        },
+    };
 
     // No leader-known gate: when the lookup cannot run, the write must fail
     // rather than be acknowledged on fewer copies than required. The local
@@ -3787,6 +4049,7 @@ pub async fn delete_handler(
                         &del_query,
                         &headers,
                         None,
+                        None,
                     )
                     .await
                 {
@@ -3906,6 +4169,7 @@ pub async fn delete_handler(
                 &path,
                 &del_query,
                 &headers,
+                None,
                 None,
             )
             .await
@@ -4762,7 +5026,7 @@ async fn read_remote_chunk_needle(
     fid: &str,
     how: RemoteRead,
 ) -> Result<ChunkBytes, String> {
-    let locations = lookup_volume(
+    let (locations, _) = lookup_volume(
         state.outgoing_grpc_tls.as_ref(),
         &state.current_master().await,
         vid.0,
@@ -5112,6 +5376,50 @@ fn maybe_decompress_gzip(data: &[u8]) -> Result<Vec<u8>, GunzipError> {
     Ok(decompressed)
 }
 
+/// Go's needle.ContentCrc32cHeader: the CRC32C of the file data an upload
+/// carries, over the bytes Content-MD5 covers (after undoing gzip), as the
+/// standard base64 of the big-endian checksum.
+const CONTENT_CRC32C_HEADER: &str = "X-Seaweed-Content-Crc32c";
+
+fn encode_content_crc32c(crc: u32) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(crc.to_be_bytes())
+}
+
+/// Go's checkContentCrc32c (weed/storage/needle/content_crc32c.go): refuse a
+/// value that is not a base64 CRC32C or that differs from the data's.
+fn check_content_crc32c(expected: &str, data: &[u8]) -> Result<(), String> {
+    use base64::Engine;
+    let want = base64::engine::general_purpose::STANDARD
+        .decode(expected)
+        .ok()
+        .and_then(|b| <[u8; 4]>::try_from(b.as_slice()).ok())
+        .map(u32::from_be_bytes)
+        .ok_or_else(|| {
+            format!(
+                "{} [{}] is not the base64 of a 4-byte crc32c",
+                CONTENT_CRC32C_HEADER, expected
+            )
+        })?;
+    let actual = crc32c::crc32c(data);
+    if want != actual {
+        return Err(format!(
+            "{} did not match crc32c of file data expected [{}] received [{}] size {}",
+            CONTENT_CRC32C_HEADER,
+            expected,
+            encode_content_crc32c(actual),
+            data.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether this process runs under `fips.mode = strict`, where it computes no
+/// MD5.
+fn strict_fips_mode() -> bool {
+    seaweed_common::fips::process_mode() == seaweed_common::fips::FipsMode::Strict
+}
+
 fn compute_md5_base64(data: &[u8]) -> String {
     use base64::Engine;
     use md5::{Digest, Md5};
@@ -5123,6 +5431,69 @@ fn compute_md5_base64(data: &[u8]) -> String {
 fn clean_windows_path_base(value: &str) -> String {
     let cleaned = value.replace('\\', "/");
     cleaned.rsplit('/').next().unwrap_or(&cleaned).to_string()
+}
+
+/// Go's multipart Part.FileName(): the RFC 2231 `filename*` that
+/// mime.FormatMediaType writes for a non-ASCII name wins over `filename`,
+/// which is the only one multer reads.
+fn part_file_name(field: &multer::Field<'_>) -> Option<String> {
+    field
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(extended_file_name)
+        .or_else(|| field.file_name().map(str::to_string))
+}
+
+/// Go's decode2231Enc for `filename*=charset'lang'percent-encoded`. A name
+/// with control characters is refused, as it would break the replica's part
+/// header.
+fn extended_file_name(disposition: &str) -> Option<String> {
+    let mut params = Vec::new();
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
+    for (i, c) in disposition.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ';' if !quoted => {
+                params.push(&disposition[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    params.push(&disposition[start..]);
+    let value = params.into_iter().skip(1).find_map(|param| {
+        let (key, value) = param.split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case("filename*")
+            .then(|| value.trim())
+    })?;
+    let mut fields = value.splitn(3, '\'');
+    let (charset, _language, encoded) = (fields.next()?, fields.next()?, fields.next()?);
+    if !charset.eq_ignore_ascii_case("utf-8") && !charset.eq_ignore_ascii_case("us-ascii") {
+        return None;
+    }
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            decoded.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        let hex = bytes.get(i + 1..i + 3)?;
+        if !hex.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        decoded.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+        i += 3;
+    }
+    String::from_utf8(decoded)
+        .ok()
+        .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
 }
 
 fn parse_content_disposition_filename(value: &str) -> Option<String> {
@@ -5161,7 +5532,7 @@ fn parse_content_disposition_filename(value: &str) -> Option<String> {
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A replica that reads the forward and never answers. Each request's
@@ -5212,10 +5583,125 @@ mod tests {
                 "",
                 &axum::http::HeaderMap::new(),
                 None,
+                None,
             )
             .await;
             assert_eq!(sent.is_ok(), done, "{method}: {sent:?}");
         }
+    }
+
+    /// A volume grown degraded keeps its placement's copy count in the super
+    /// block; the master's min_writable_copies lets it write with fewer.
+    #[tokio::test]
+    async fn http_replicated_write_uses_the_master_min_writable_copies() {
+        use crate::storage::super_block::ReplicaPlacement;
+        use tower::ServiceExt;
+
+        let app = axum::Router::new().fallback(|| async { StatusCode::CREATED });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (min_writable_copies, written) in [(0, false), (2, true), (3, false)] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut state = volume_test_state(&tmp);
+            Arc::get_mut(&mut state).unwrap().self_url = "127.0.0.1:8080".to_string();
+            state
+                .store
+                .read()
+                .unwrap()
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1
+                .set_replica_placement(ReplicaPlacement::from_string("200").unwrap())
+                .unwrap();
+            *state.current_master_url.write().await = spawn_lookup_master(move |vid| {
+                let location = |url: String| master_pb::Location {
+                    url,
+                    ..Default::default()
+                };
+                let mut answer = lookup_answer(
+                    vid,
+                    vec![
+                        location("127.0.0.1:8080".to_string()),
+                        location(peer.to_string()),
+                    ],
+                    "",
+                );
+                answer.volume_id_locations[0].min_writable_copies = min_writable_copies;
+                Ok(answer)
+            })
+            .await;
+
+            let response = super::super::volume_server::build_admin_router(state)
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/1,{:x}{TEST_COOKIE:08x}", 0x6e7a_0c04u64))
+                        .body(Body::from("x"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status() == StatusCode::CREATED,
+                written,
+                "{min_writable_copies}: {}",
+                response.status()
+            );
+        }
+    }
+
+    /// A write forward carries a JWT signed for it, not the incoming one, which
+    /// can expire while the body streams in.
+    #[tokio::test]
+    async fn test_replicated_write_forwards_a_fresh_jwt() {
+        use crate::security::{SigningKey, decode_jwt};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().fallback(move |request: Request<Body>| {
+            let auths: Vec<String> = request
+                .headers()
+                .get_all(header::AUTHORIZATION)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect();
+            let _ = sent.send((request.uri().query().unwrap_or("").to_string(), auths));
+            async { StatusCode::CREATED }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = remote_manifest_state(&tmp, spawn_lookup(peer).await);
+        let key = SigningKey(b"replica-forward-key".to_vec());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer stale".parse().unwrap());
+        do_replicated_request(
+            &state,
+            1,
+            Method::POST,
+            "/1,01ab_1",
+            "ts=1",
+            &headers,
+            Some(bytes::Bytes::from_static(b"x")),
+            Some(&ReplicaJwt {
+                signing_key: key.clone(),
+                expires_after_sec: 10,
+                file_id: "1,01ab".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        let (query, auths) = received.try_recv().expect("no forward");
+        assert_eq!(query, "ts=1&type=replicate");
+        assert_eq!(auths.len(), 1, "{auths:?}");
+        let token = auths[0].strip_prefix("Bearer ").unwrap();
+        let claims = decode_jwt(&key, token, &[]).unwrap();
+        assert_eq!(claims.fid.as_deref(), Some("1,01ab"));
+        assert!(claims.exp.is_some());
+        assert_eq!(
+            without_query_jwt("jwt=stale&%6Awt=x&ts=1&xjwt=y"),
+            "ts=1&xjwt=y"
+        );
     }
 
     /// The whole replicated write path, not only the request builder: the
@@ -5237,6 +5723,7 @@ mod tests {
             "",
             &axum::http::HeaderMap::new(),
             Some(body),
+            None,
         )
         .await;
         let took = started.elapsed();
@@ -5253,6 +5740,46 @@ mod tests {
             took >= bound && took < bound + std::time::Duration::from_secs(5),
             "{took:?}"
         );
+    }
+
+    /// A replica that resets the connection mid-body, as one closing a
+    /// pooled connection at its idle timeout does, gets the forward once more.
+    #[tokio::test]
+    async fn test_replicated_write_resends_after_a_connection_reset() {
+        use tokio::io::AsyncReadExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        let (received, mut receipts) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = vec![0u8; 1024];
+            let _ = socket.read(&mut head).await;
+            socket.set_zero_linger().unwrap();
+            drop(socket);
+            let app = axum::Router::new()
+                .fallback(move |body: bytes::Bytes| {
+                    let _ = received.send(body.len());
+                    async { StatusCode::CREATED }
+                })
+                .layer(axum::extract::DefaultBodyLimit::disable());
+            axum::serve(listener, app).await.unwrap();
+        });
+        let state = remote_manifest_state(&tmp, spawn_lookup(peer).await);
+        let body = bytes::Bytes::from(vec![7u8; 8 << 20]);
+        let sent = do_replicated_request(
+            &state,
+            1,
+            axum::http::Method::POST,
+            "/1,01ab",
+            "",
+            &axum::http::HeaderMap::new(),
+            Some(body.clone()),
+            None,
+        )
+        .await;
+        sent.expect("the resend reaches the replica on a new connection");
+        assert_eq!(receipts.try_recv(), Ok(body.len()));
     }
 
     /// A peer that accepts the connection but never answers (a silent
@@ -5331,6 +5858,17 @@ mod tests {
                 .map(|(_, v)| v.as_str()),
             Some("true")
         );
+    }
+
+    #[test]
+    fn test_override_query_fields_removes_src() {
+        let q = override_query_fields(
+            "%73rc=client&fsync=true&type=x",
+            &[("type", "replicate".to_string())],
+            &["src"],
+        )
+        .unwrap();
+        assert_eq!(q, "fsync=true&type=replicate");
     }
 
     /// Every URL form the volume server accepts, against what Go's
@@ -6019,7 +6557,7 @@ mod tests {
 
     /// Serve `answer` as the master's gRPC LookupVolume. The returned address
     /// carries an unused HTTP port, so a lookup over HTTP would fail.
-    async fn spawn_lookup_master(
+    pub(crate) async fn spawn_lookup_master(
         answer: impl Fn(&str) -> Result<master_pb::LookupVolumeResponse, tonic::Status>
         + Send
         + Sync
@@ -6035,7 +6573,7 @@ mod tests {
         format!("127.0.0.1:1.{}", port)
     }
 
-    fn lookup_answer(
+    pub(crate) fn lookup_answer(
         volume_id: &str,
         locations: Vec<master_pb::Location>,
         error: &str,
@@ -6088,7 +6626,7 @@ mod tests {
         .await;
 
         for _ in 0..2 {
-            let locations = super::lookup_volume(None, &master_url, 31)
+            let (locations, _) = super::lookup_volume(None, &master_url, 31)
                 .await
                 .expect("lookup over the master's gRPC port");
             assert_eq!(locations.len(), 1);
@@ -6139,7 +6677,7 @@ mod tests {
         })
         .await;
 
-        let locations = super::lookup_volume(None, &master_url, 7)
+        let (locations, _) = super::lookup_volume(None, &master_url, 7)
             .await
             .expect("missing volume is not a lookup failure");
         assert!(locations.is_empty());
@@ -6636,6 +7174,233 @@ mod tests {
             .add_volume(VolumeId(1), DiskType::HardDrive, &VolumeSpec::default())
             .unwrap();
         test_state_with_store(store)
+    }
+
+    /// An upload that finds no budget within the wait answers 503 with
+    /// Retry-After, the same as the Go volume server.
+    #[tokio::test]
+    async fn upload_limit_timeout_answers_503_with_retry_after() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.concurrent_upload_limit = 10;
+            s.inflight_upload_data_timeout = std::time::Duration::from_millis(50);
+        }
+        state.inflight_upload_bytes.store(11, Ordering::Relaxed);
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/1,0123456789abcdef")
+            .header(header::CONTENT_LENGTH, "4")
+            .body(Body::from("abcd"))
+            .unwrap();
+        let resp = post_handler(State(state.clone()), request).await;
+
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers().get(header::RETRY_AFTER).unwrap(),
+            &header::HeaderValue::from_static("1")
+        );
+        assert!(resp.headers().get(header::CONNECTION).is_none());
+        assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 11);
+    }
+
+    /// A gateway's fan-out write (type=replicate&src=client) waits for upload
+    /// budget like any client write; a primary's own forward does not.
+    #[tokio::test]
+    async fn upload_limit_counts_gateway_fan_out_not_replica_forward() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.concurrent_upload_limit = 10;
+            s.inflight_upload_data_timeout = std::time::Duration::from_millis(50);
+        }
+        state.inflight_upload_bytes.store(11, Ordering::Relaxed);
+
+        let post = |uri: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::CONTENT_LENGTH, "4")
+                .body(Body::from("abcd"))
+                .unwrap()
+        };
+        let fan_out = post_handler(
+            State(state.clone()),
+            post("/1,0123456789abcdef?type=replicate&src=client"),
+        )
+        .await;
+        assert_eq!(fan_out.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let forward = post_handler(
+            State(state.clone()),
+            post("/1,0123456789abcdef?type=replicate"),
+        )
+        .await;
+        assert_ne!(forward.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 11);
+    }
+
+    /// A forward whose size the in-flight counter cannot hold is refused
+    /// instead of wrapping the counter negative.
+    #[tokio::test]
+    async fn upload_limit_refuses_a_forward_the_counter_cannot_hold() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.concurrent_upload_limit = 10;
+            s.inflight_upload_data_timeout = std::time::Duration::from_millis(50);
+        }
+        state.inflight_upload_bytes.store(4 << 20, Ordering::Relaxed);
+
+        let request = |uri: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::CONTENT_LENGTH, i64::MAX.to_string())
+                .body(Body::from("abcd"))
+                .unwrap()
+        };
+        for uri in [
+            "/1,0123456789abcdef?type=replicate",
+            "/1,0123456789abcdef?type=replicate&src=client",
+        ] {
+            let resp = post_handler(State(state.clone()), request(uri)).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            assert_eq!(
+                state.inflight_upload_bytes.load(Ordering::Relaxed),
+                4 << 20,
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_charge_matches_go() {
+        assert_eq!(upload_charge(Some(0), 8 << 20, 10), 0);
+        assert_eq!(upload_charge(Some(123), 8 << 20, 10), 123);
+        assert_eq!(upload_charge(None, 8 << 20, 100 << 20), 8 << 20);
+        assert_eq!(upload_charge(None, 8 << 20, 10 << 20), 5 << 20);
+        assert_eq!(upload_charge(None, 8 << 20, 1), 1);
+        assert_eq!(upload_charge(None, 8 << 20, 0), 8 << 20);
+        assert_eq!(upload_charge(None, 0, 10), 5);
+    }
+
+    /// A chunked upload without Content-Length still reserves upload budget.
+    #[tokio::test]
+    async fn upload_limit_charges_an_unknown_length_upload() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.concurrent_upload_limit = 10;
+            s.inflight_upload_data_timeout = std::time::Duration::from_millis(50);
+        }
+        state.inflight_upload_bytes.store(6, Ordering::Relaxed);
+
+        let body = Body::from_stream(futures::stream::iter(vec![Ok::<_, std::io::Error>(
+            bytes::Bytes::from_static(b"abcd"),
+        )]));
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/1,0123456789abcdef")
+            .body(body)
+            .unwrap();
+        let resp = post_handler(State(state.clone()), request).await;
+
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers().get(header::CONNECTION).unwrap(),
+            &header::HeaderValue::from_static("close")
+        );
+        assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn upload_admits_matches_go() {
+        assert!(upload_admits(1 << 40, 1 << 30, 0));
+        assert!(upload_admits(6, 4, 10));
+        assert!(!upload_admits(8, 4, 10));
+        assert!(upload_admits(0, 100, 10));
+        assert!(!upload_admits(1, 100, 10));
+        assert!(upload_admits(10, 0, 10));
+        assert!(!upload_admits(11, i64::MAX, 10));
+    }
+
+    /// Admission counts the request's own size: under the limit is not
+    /// enough when the upload would overshoot it.
+    #[tokio::test]
+    async fn upload_limit_refuses_an_upload_that_would_overshoot() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.concurrent_upload_limit = 10;
+            s.inflight_upload_data_timeout = std::time::Duration::from_millis(50);
+        }
+        state.inflight_upload_bytes.store(8, Ordering::Relaxed);
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/1,0123456789abcdef")
+            .header(header::CONTENT_LENGTH, "4")
+            .body(Body::from("abcd"))
+            .unwrap();
+        let resp = post_handler(State(state.clone()), request).await;
+
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 8);
+    }
+
+    #[tokio::test]
+    async fn upload_limit_waiter_proceeds_once_budget_is_released() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.concurrent_upload_limit = 10;
+            s.inflight_upload_data_timeout = std::time::Duration::from_secs(4);
+        }
+        state.inflight_upload_bytes.store(8, Ordering::Relaxed);
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/1,0123456789abcdef")
+            .header(header::CONTENT_LENGTH, "4")
+            .body(Body::from("abcd"))
+            .unwrap();
+        let waiter = tokio::spawn(post_handler(State(state.clone()), request));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished());
+        state.inflight_upload_bytes.store(0, Ordering::Relaxed);
+        state.upload_notify.notify_waiters();
+
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter should be admitted once budget is released")
+            .unwrap();
+        assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn client_upload_wait_is_capped() {
+        use std::time::Duration;
+        assert_eq!(
+            client_upload_wait(Duration::ZERO),
+            VOLUME_CLIENT_UPLOAD_WAIT_CAP
+        );
+        assert_eq!(
+            client_upload_wait(Duration::from_millis(50)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            client_upload_wait(Duration::from_secs(60)),
+            VOLUME_CLIENT_UPLOAD_WAIT_CAP
+        );
     }
 
     #[tokio::test]
@@ -9040,7 +9805,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_local_refusal_after_replica_append_is_not_marked() {
+    async fn http_replicated_write_refusal_is_not_marked() {
         for local_read_only in [true, false] {
             use crate::storage::super_block::ReplicaPlacement;
             use tower::ServiceExt;
@@ -9113,18 +9878,18 @@ mod tests {
                 }
             );
             assert!(response.headers().get("x-seaweed-write-outcome").is_none());
-            let (refused, written) = if local_read_only {
-                (&volume, &peer_volume)
-            } else {
-                (&peer_volume, &volume)
-            };
-            assert_eq!(refused.dat_file_size().unwrap(), before);
+            assert_eq!(peer_volume.dat_file_size().unwrap(), before);
+            if local_read_only {
+                assert_eq!(volume.dat_file_size().unwrap(), before);
+                peer_server.abort();
+                continue;
+            }
             let mut stored = Needle {
                 id: NeedleId(id),
                 cookie: Cookie(TEST_COOKIE),
                 ..Needle::default()
             };
-            written.read_needle(&mut stored).unwrap();
+            volume.read_needle(&mut stored).unwrap();
             assert_eq!(stored.data, payload);
             peer_server.abort();
         }
@@ -9285,6 +10050,8 @@ mod tests {
             "%6Awt=expired&tag=a%2Fb+%2B&tag=x%20y&bare&ts=1700000000&%74ype=client&type=old";
         let expected_query =
             "%6Awt=expired&tag=a%2Fb+%2B&tag=x%20y&bare&ts=1700000000&type=replicate";
+        // A write forward carries a fresh JWT, so it drops the query token.
+        let expected_write_query = "tag=a%2Fb+%2B&tag=x%20y&bare&ts=1700000000&type=replicate";
         let payload = b"authenticated replica bytes";
         for method in [Method::POST, Method::DELETE] {
             let response = tokio::time::timeout(
@@ -9328,7 +10095,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(*queries.lock().unwrap(), [expected_query, expected_query]);
+        assert_eq!(
+            *queries.lock().unwrap(),
+            [expected_write_query, expected_query]
+        );
         peer_server.abort();
     }
 
@@ -9504,6 +10274,276 @@ mod tests {
             volume.read_needle(&mut stored).unwrap();
             assert_eq!(stored.is_compressed(), compressed, "query {query:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn http_upload_checks_content_crc32c() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let payload = "chunk bytes from the uploader ".repeat(64);
+        let gzipped = try_gzip_data(payload.as_bytes()).unwrap();
+        let right = encode_content_crc32c(crc32c::crc32c(payload.as_bytes()));
+        let wrong = encode_content_crc32c(crc32c::crc32c(b"other bytes"));
+        let (right, wrong) = (right.as_str(), wrong.as_str());
+        for (id, crc, gzip, want) in [
+            (0x6e7a_0c20u64, None, false, StatusCode::CREATED),
+            (0x6e7a_0c21, Some(right), false, StatusCode::CREATED),
+            (0x6e7a_0c22, Some(wrong), false, StatusCode::BAD_REQUEST),
+            (0x6e7a_0c23, Some("AAAA"), false, StatusCode::BAD_REQUEST),
+            (0x6e7a_0c24, Some(right), true, StatusCode::CREATED),
+            (0x6e7a_0c25, Some(wrong), true, StatusCode::BAD_REQUEST),
+        ] {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+                .header(header::CONTENT_TYPE, "application/octet-stream");
+            if gzip {
+                request = request.header(header::CONTENT_ENCODING, "gzip");
+            }
+            if let Some(crc) = crc {
+                request = request.header(CONTENT_CRC32C_HEADER, crc);
+            }
+            let body = if gzip {
+                gzipped.clone()
+            } else {
+                payload.as_bytes().to_vec()
+            };
+            let response = super::super::volume_server::build_admin_router(state.clone())
+                .oneshot(request.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), want, "{crc:?} gzip {gzip}");
+            if want == StatusCode::BAD_REQUEST {
+                let text = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                assert!(
+                    String::from_utf8_lossy(&text).contains(CONTENT_CRC32C_HEADER),
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
+    /// A multipart upload whose parts carry no filename uses the first part
+    /// with its headers, as Go does, so its gzip body is checked unzipped.
+    #[tokio::test]
+    async fn http_multipart_without_filename_keeps_the_part_headers() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let payload = "first part bytes ".repeat(64);
+        let gzipped = try_gzip_data(payload.as_bytes()).unwrap();
+        let mut body = b"--b\r\nContent-Disposition: form-data; name=\"file\"\r\n\
+Content-Encoding: gzip\r\n\r\n"
+            .to_vec();
+        body.extend_from_slice(&gzipped);
+        body.extend_from_slice(b"\r\n--b--\r\n");
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1,6e7a0c28{TEST_COOKIE:08x}"))
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
+            .header(
+                CONTENT_CRC32C_HEADER,
+                encode_content_crc32c(crc32c::crc32c(payload.as_bytes())),
+            )
+            .body(Body::from(body))
+            .unwrap();
+        let response = super::super::volume_server::build_admin_router(state)
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    #[test]
+    fn test_extended_file_name() {
+        assert_eq!(
+            extended_file_name("form-data; filename*=utf-8''na%C3%AFve.txt; name=file"),
+            Some("naïve.txt".to_string())
+        );
+        assert_eq!(
+            extended_file_name("form-data; name=file; FILENAME*=US-ASCII'en'a%20b.txt"),
+            Some("a b.txt".to_string())
+        );
+        assert_eq!(
+            extended_file_name(r#"form-data; name="a\";b"; filename*=utf-8''x.txt"#),
+            Some("x.txt".to_string())
+        );
+        for value in [
+            "form-data; filename=\"a.txt\"; name=file",
+            "form-data; filename*=iso-8859-1''na%EFve.txt",
+            "form-data; filename*=utf-8''bad%G1",
+            "form-data; filename*=utf-8''cut%C",
+            "form-data; filename*=utf-8''%FF",
+            "form-data; filename*=na%C3%AFve.txt",
+            "form-data; name=\"note; filename*=utf-8''decoy\"",
+            "form-data; filename*=utf-8''a%0D%0A%0D%0Ab.txt",
+        ] {
+            assert_eq!(extended_file_name(value), None, "{value}");
+        }
+    }
+
+    /// Go's uploader names a non-ASCII file with `filename*`; the part is
+    /// still found as the file, after a part without a filename.
+    #[tokio::test]
+    async fn http_multipart_reads_the_extended_filename() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let payload = "na\u{ef}ve chunk bytes ".repeat(64);
+        let gzipped = try_gzip_data(payload.as_bytes()).unwrap();
+        let mut body = b"--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nx\r\n\
+--b\r\nContent-Disposition: form-data; filename*=utf-8''na%C3%AFve.txt; name=file\r\n\
+Content-Encoding: gzip\r\n\r\n"
+            .to_vec();
+        body.extend_from_slice(&gzipped);
+        body.extend_from_slice(b"\r\n--b--\r\n");
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1,6e7a0c29{TEST_COOKIE:08x}"))
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
+            .header(
+                CONTENT_CRC32C_HEADER,
+                encode_content_crc32c(crc32c::crc32c(payload.as_bytes())),
+            )
+            .body(Body::from(body))
+            .unwrap();
+        let response = super::super::volume_server::build_admin_router(state)
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    /// The primary forwards the client's CRC32C so the replica checks it too.
+    #[tokio::test]
+    async fn http_replica_gets_the_content_crc32c() {
+        use crate::storage::super_block::ReplicaPlacement;
+        use tower::ServiceExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        Arc::get_mut(&mut state).unwrap().self_url = "127.0.0.1:8080".to_string();
+        state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap()
+            .1
+            .set_replica_placement(ReplicaPlacement::from_string("001").unwrap())
+            .unwrap();
+        let forwarded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = forwarded.clone();
+        let peer = axum::Router::new().fallback(move |headers: HeaderMap| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(
+                    headers
+                        .get(CONTENT_CRC32C_HEADER)
+                        .map(|v| v.to_str().unwrap().to_string()),
+                );
+                (StatusCode::CREATED, "{}")
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let peer_server = tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+        *state.current_master_url.write().await = spawn_replica_master(peer_addr).await;
+
+        let payload = "compressible replica text ".repeat(64);
+        let crc = encode_content_crc32c(crc32c::crc32c(payload.as_bytes()));
+        for (id, sent) in [(0x6e7a_0c26u64, Some(crc.as_str())), (0x6e7a_0c27, None)] {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+                .header(header::CONTENT_TYPE, "text/plain");
+            if let Some(crc) = sent {
+                request = request.header(CONTENT_CRC32C_HEADER, crc);
+            }
+            let response = super::super::volume_server::build_admin_router(state.clone())
+                .oneshot(request.body(Body::from(payload.clone())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+        }
+        assert_eq!(*forwarded.lock().unwrap(), vec![Some(crc.clone()), None]);
+        peer_server.abort();
+    }
+
+    /// A rotated JPEG goes to the replica with the CRC32C of the rewritten
+    /// bytes, as Go's replicaContentCrc32c sends.
+    #[tokio::test]
+    async fn http_replica_gets_the_crc32c_of_a_rotated_jpeg() {
+        use crate::storage::super_block::ReplicaPlacement;
+        use tower::ServiceExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let s = Arc::get_mut(&mut state).unwrap();
+        s.self_url = "127.0.0.1:8080".to_string();
+        s.fix_jpg_orientation = true;
+        state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap()
+            .1
+            .set_replica_placement(ReplicaPlacement::from_string("001").unwrap())
+            .unwrap();
+        let forwarded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = forwarded.clone();
+        let peer = axum::Router::new().fallback(move |headers: HeaderMap| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(
+                    headers
+                        .get(CONTENT_CRC32C_HEADER)
+                        .map(|v| v.to_str().unwrap().to_string()),
+                );
+                (StatusCode::CREATED, "{}")
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let peer_server = tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+        *state.current_master_url.write().await = spawn_replica_master(peer_addr).await;
+
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(3, 2))
+            .write_to(&mut encoded, image::ImageFormat::Jpeg)
+            .unwrap();
+        let exif: &[u8] =
+            b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x03\0\0\0\0\0\0";
+        let mut tagged = vec![0xFF, 0xD8, 0xFF, 0xE1, 0, exif.len() as u8 + 2];
+        tagged.extend_from_slice(exif);
+        tagged.extend_from_slice(&encoded.into_inner()[2..]);
+        let rotated = crate::images::fix_jpg_orientation(&tagged);
+        assert_ne!(rotated, tagged);
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1,6e7a0c2a{TEST_COOKIE:08x}"))
+            .header(header::CONTENT_TYPE, "image/jpeg")
+            .header(
+                CONTENT_CRC32C_HEADER,
+                encode_content_crc32c(crc32c::crc32c(&tagged)),
+            )
+            .body(Body::from(tagged))
+            .unwrap();
+        let response = super::super::volume_server::build_admin_router(state)
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            *forwarded.lock().unwrap(),
+            vec![Some(encode_content_crc32c(crc32c::crc32c(&rotated)))]
+        );
+        peer_server.abort();
     }
 
     #[tokio::test]

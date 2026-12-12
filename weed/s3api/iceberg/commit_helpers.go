@@ -103,6 +103,10 @@ type icebergRequestError struct {
 	message string
 }
 
+func (e *icebergRequestError) Error() string {
+	return fmt.Sprintf("%s: %s", e.errType, e.message)
+}
+
 type createOnCommitInput struct {
 	bucketARN         string
 	markerBucket      string
@@ -116,6 +120,7 @@ type createOnCommitInput struct {
 	baseMetadataVer   int
 	updates           table.Updates
 	statisticsUpdates []statisticsUpdate
+	stagedAt          time.Time
 }
 
 func isS3TablesConflict(err error) bool {
@@ -230,6 +235,13 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 		}
 	}
 
+	if strings.TrimSuffix(newMetadata.Location(), "/") != strings.TrimSuffix(input.location, "/") {
+		return nil, &icebergRequestError{
+			status:  http.StatusBadRequest,
+			errType: "BadRequestException",
+			message: s3tables.ErrClientTableLocation.Error(),
+		}
+	}
 	metadataBucket, metadataPath, err := parseS3Location(input.location)
 	if err != nil {
 		return nil, &icebergRequestError{
@@ -272,9 +284,13 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 		MetadataLocation: newMetadataLocation,
 	}
 	var createResp s3tables.CreateTableResponse
+	createCtx := ctx
+	if !input.stagedAt.IsZero() {
+		createCtx = s3tables.WithTableStagedAt(ctx, input.stagedAt)
+	}
 	createErr := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		mgrClient := s3tables.NewManagerClient(client)
-		return s.tablesManager.Execute(ctx, mgrClient, "CreateTable", createReq, &createResp, input.identityName)
+		return s.tablesManager.Execute(s3tables.WithCatalogAssignedLocation(createCtx), mgrClient, "CreateTable", createReq, &createResp, input.identityName)
 	})
 	tableCreatedConcurrently := &icebergRequestError{
 		status:  http.StatusConflict,
@@ -307,7 +323,7 @@ func (s *Server) finalizeCreateOnCommit(ctx context.Context, input createOnCommi
 	if markerBucket == "" {
 		markerBucket = metadataBucket
 	}
-	if markerErr := s.deleteStageCreateMarkers(ctx, markerBucket, input.namespace, input.tableName); markerErr != nil {
+	if markerErr := s.deleteStageCreateMarkers(ctx, markerBucket, input.namespace, input.tableName, input.location); markerErr != nil {
 		glog.V(1).Infof("Iceberg: failed to cleanup stage-create markers for %s.%s after finalize: %v", flattenNamespacePath(input.namespace), input.tableName, markerErr)
 	}
 
@@ -390,4 +406,12 @@ func (s *Server) authorizeViewCommit(ctx context.Context, bucketARN string, name
 	}
 	glog.V(1).Infof("Iceberg: view commit authorization for %s failed: %v", viewName, err)
 	return &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Failed to authorize commit: " + err.Error()}
+}
+
+// keepsLocation refuses a commit whose set-location would move an existing table.
+func keepsLocation(base, updated table.Metadata) *icebergRequestError {
+	if strings.TrimSuffix(updated.Location(), "/") != strings.TrimSuffix(base.Location(), "/") {
+		return &icebergRequestError{http.StatusBadRequest, "BadRequestException", "a table's location cannot be changed"}
+	}
+	return nil
 }

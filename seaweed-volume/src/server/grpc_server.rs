@@ -51,6 +51,36 @@ fn scrub_mode_label(mode: i32) -> &'static str {
     }
 }
 
+/// Maps a failed EC shard copy to a bounded reason label. Errors from the
+/// source arrive as gRPC text, so it matches messages. Mirrors Go's
+/// ecShardCopyFailureReason.
+fn ec_shard_copy_failure_reason(status: &Status) -> &'static str {
+    use crate::metrics as m;
+    let code = status.code();
+    let msg = status.message().to_lowercase();
+    if msg.contains(".ecx is 0 bytes") {
+        m::EC_SHARD_COPY_EMPTY_INDEX
+    } else if code == tonic::Code::ResourceExhausted || msg.contains("no space left") {
+        m::EC_SHARD_COPY_NO_SPACE
+    } else if code == tonic::Code::DeadlineExceeded
+        || msg.contains("deadline exceeded")
+        || msg.contains("deadlineexceeded")
+        || msg.contains("deadline expired")
+        || msg.contains("deadline has elapsed")
+        || msg.contains("timeout")
+        || msg.contains("timed out")
+    {
+        m::EC_SHARD_COPY_TIMEOUT
+    } else if code == tonic::Code::NotFound || msg.contains("not found") || msg.contains("notfound")
+    {
+        m::EC_SHARD_COPY_SOURCE_NOT_FOUND
+    } else if msg.contains("input/output error") {
+        m::EC_SHARD_COPY_IO_ERROR
+    } else {
+        m::EC_SHARD_COPY_OTHER
+    }
+}
+
 /// Go formats the id in decimal; fs.verify matches the "needle not found " prefix.
 fn needle_not_found(needle_id: NeedleId) -> Status {
     Status::not_found(format!("needle not found {}", needle_id.0))
@@ -1111,6 +1141,8 @@ impl VolumeServer for VolumeGrpcService {
         self.state.check_maintenance()?;
         let req = request.into_inner();
         let mut results = Vec::new();
+        let mut replica_errs: std::collections::HashMap<u32, Result<(), String>> =
+            std::collections::HashMap::new();
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1131,6 +1163,23 @@ impl VolumeServer for VolumeGrpcService {
                     continue;
                 }
             };
+
+            let vid = file_id.volume_id.0;
+            if !req.skip_replica_check && !replica_errs.contains_key(&vid) {
+                let checked =
+                    crate::server::handlers::check_delete_replicas(&self.state, vid).await;
+                replica_errs.insert(vid, checked);
+            }
+            if let Some(Err(e)) = replica_errs.get(&vid) {
+                results.push(volume_server_pb::DeleteResult {
+                    file_id: fid_str.clone(),
+                    status: 503,
+                    error: e.clone(),
+                    size: 0,
+                    version: 0,
+                });
+                continue;
+            }
 
             let mut n = Needle {
                 id: file_id.key,
@@ -1423,15 +1472,21 @@ impl VolumeServer for VolumeGrpcService {
     ) -> Result<Response<volume_server_pb::VacuumVolumeCheckResponse>, Status> {
         let vid = VolumeId(request.into_inner().volume_id);
         let store = self.state.store.read().unwrap();
-        let (garbage_ratio, disk_space_low) = match store.find_volume(vid) {
+        let (garbage_ratio, disk_space_low, can_delete_mark) = match store.find_volume(vid) {
             Some((_, vol)) => {
                 // disk_space_low only counts when it is the sole read-only
                 // cause — an operator mark or I/O quarantine still shields
                 // the volume.
                 let (_, no_write_or_delete, no_write_can_delete, is_low) = vol.read_only_reasons();
+                // A readonlyCanDelete mark keeps taking deletes, so compacting
+                // their space away stays within it; a mark that refuses
+                // deletes or an I/O quarantine still wins. A remote-tiered
+                // volume carries the same flag but cannot be compacted in
+                // place.
                 (
                     vol.garbage_level(),
                     is_low && !no_write_or_delete && !no_write_can_delete,
+                    no_write_can_delete && !no_write_or_delete && !vol.has_remote_file(),
                 )
             }
             None => {
@@ -1441,6 +1496,7 @@ impl VolumeServer for VolumeGrpcService {
         Ok(Response::new(volume_server_pb::VacuumVolumeCheckResponse {
             garbage_ratio,
             disk_space_low,
+            can_delete_mark,
         }))
     }
 
@@ -1496,16 +1552,16 @@ impl VolumeServer for VolumeGrpcService {
             };
             match vol {
                 None => Err(crate::storage::volume::VolumeError::VolumeNotFound(vid)),
-                Some(vol) => {
+                Some(vol) => vol.claim_compaction().and_then(|claim| {
                     // Go's CommitCompact waits out leased readers under
                     // dataFileAccessLock — do it without holding the store
                     // guard, so a slow download stalls only this vacuum.
                     let _sync_guard = vol.data_file_sync_lock().lock().unwrap();
                     let _lease = vol.instance().write_lock();
                     let is_read_only = vol.is_read_only();
-                    vol.commit_compact_held()
+                    vol.commit_compact_held(&claim)
                         .map(|_| (is_read_only, vol.dat_file_size().unwrap_or(0)))
-                }
+                }),
             }
         };
         crate::metrics::VACUUMING_HISTOGRAM
@@ -1574,6 +1630,7 @@ impl VolumeServer for VolumeGrpcService {
         self.check_grpc_admin_auth(&request)?;
         self.state.check_maintenance()?;
         let req = request.into_inner();
+        check_volume_collection(&req.collection).map_err(Status::invalid_argument)?;
         let vid = VolumeId(req.volume_id);
         let rp = crate::storage::super_block::ReplicaPlacement::from_string(&req.replication)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -1977,6 +2034,8 @@ impl VolumeServer for VolumeGrpcService {
     ) -> Result<Response<volume_server_pb::VolumeMountResponse>, Status> {
         self.check_grpc_admin_auth(&request)?;
         let req = request.into_inner();
+        check_volume_collection(req.collection.as_deref().unwrap_or_default())
+            .map_err(Status::invalid_argument)?;
         let vid = VolumeId(req.volume_id);
 
         // A decode in flight may be mid-compaction on this volume's
@@ -2337,6 +2396,7 @@ impl VolumeServer for VolumeGrpcService {
         self.check_grpc_admin_auth(&request)?;
         self.state.check_maintenance()?;
         let req = request.into_inner();
+        check_volume_collection(&req.collection).map_err(Status::invalid_argument)?;
         let vid = VolumeId(req.volume_id);
 
         if !self.state.allow_untrusted_remote_endpoints {
@@ -3427,6 +3487,7 @@ impl VolumeServer for VolumeGrpcService {
         self.check_grpc_admin_auth(&request)?;
         self.state.check_maintenance()?;
         let req = request.into_inner();
+        check_volume_collection(&req.collection).map_err(Status::invalid_argument)?;
         let vid = VolumeId(req.volume_id);
         let collection = &req.collection;
 
@@ -3897,6 +3958,7 @@ impl VolumeServer for VolumeGrpcService {
         self.check_grpc_admin_auth(&request)?;
         self.state.check_maintenance()?;
         let req = request.into_inner();
+        check_volume_collection(&req.collection).map_err(Status::invalid_argument)?;
         let vid = VolumeId(req.volume_id);
 
         if !self.state.allow_untrusted_remote_endpoints {
@@ -3931,16 +3993,42 @@ impl VolumeServer for VolumeGrpcService {
             state: self.state.clone(),
         };
         let request_id = crate::server::request_id::current_request_id();
+        let collection = req.collection.clone();
+        let source = req.source_data_node.clone();
+        let wire_shard_ids = req.shard_ids.clone();
+        let report = move |status: &Status| {
+            let reason = ec_shard_copy_failure_reason(status);
+            crate::metrics::EC_SHARD_COPY_FAILURES
+                .with_label_values(&[collection.as_str(), reason])
+                .inc();
+            tracing::warn!(
+                "VolumeEcShardsCopy volume {} shards {:?} from {} failed ({}): {}",
+                vid,
+                wire_shard_ids,
+                source,
+                reason,
+                status.message()
+            );
+        };
+        let task_report = report.clone();
         tokio::spawn(async move {
             let _lifecycle = lifecycle;
             let copy = svc.volume_ec_shards_copy_locked(req, vid, shard_ids);
-            match request_id {
+            let result = match request_id {
                 Some(id) => crate::server::request_id::scope_request_id(id, copy).await,
                 None => copy.await,
+            };
+            if let Err(status) = &result {
+                task_report(status);
             }
+            result
         })
         .await
-        .map_err(|e| Status::internal(format!("VolumeEcShardsCopy volume {}: {}", vid, e)))?
+        .map_err(|e| {
+            let status = Status::internal(format!("VolumeEcShardsCopy volume {}: {}", vid, e));
+            report(&status);
+            status
+        })?
     }
 
     /// Allowed in maintenance mode: like `volume_delete` it only removes data, and
@@ -3951,6 +4039,7 @@ impl VolumeServer for VolumeGrpcService {
     ) -> Result<Response<volume_server_pb::VolumeEcShardsDeleteResponse>, Status> {
         self.check_grpc_admin_auth(&request)?;
         let req = request.into_inner();
+        check_volume_collection(&req.collection).map_err(Status::invalid_argument)?;
         let vid = VolumeId(req.volume_id);
 
         if req.full_teardown {
@@ -4094,6 +4183,7 @@ impl VolumeServer for VolumeGrpcService {
         request: Request<volume_server_pb::VolumeEcShardsMountRequest>,
     ) -> Result<Response<volume_server_pb::VolumeEcShardsMountResponse>, Status> {
         let req = request.into_inner();
+        check_volume_collection(&req.collection).map_err(Status::invalid_argument)?;
         let vid = VolumeId(req.volume_id);
 
         // Pre-validate the ENTIRE batch before any mutation: validating inside
@@ -4425,6 +4515,7 @@ impl VolumeServer for VolumeGrpcService {
         self.check_grpc_admin_auth(&request)?;
         self.state.check_maintenance()?;
         let req = request.into_inner();
+        check_volume_collection(&req.collection).map_err(Status::invalid_argument)?;
         let vid = VolumeId(req.volume_id);
 
         // Staged mode: the caller decoded off-box and streamed the normal volume
@@ -5967,6 +6058,8 @@ mod copy_source {
                 .await
                 .map_err(|e| Status::internal(format!("read volume file status failed, {}", e)))?
                 .into_inner();
+            super::check_volume_collection(&vol_info.collection)
+                .map_err(|e| Status::internal(format!("source volume {}: {}", volume_id, e)))?;
             Ok(Self(vol_info))
         }
     }
@@ -8434,6 +8527,75 @@ mod tests {
     use std::sync::RwLock;
     use tempfile::TempDir;
     use tokio_stream::StreamExt;
+
+    #[test]
+    fn test_ec_shard_copy_failure_reason() {
+        use crate::metrics as m;
+        let cases = [
+            (
+                Status::internal(format!(
+                    "VolumeEcShardsCopy volume 7 copy .ec01: {}",
+                    Status::not_found("No such file or directory (os error 2)")
+                )),
+                m::EC_SHARD_COPY_SOURCE_NOT_FOUND,
+            ),
+            (
+                Status::internal(
+                    "failed to copy /d/7.ec01 file: rpc error: code = NotFound desc = gone",
+                ),
+                m::EC_SHARD_COPY_SOURCE_NOT_FOUND,
+            ),
+            (
+                Status::internal(format!(
+                    "VolumeEcShardsCopy volume 7 copy .ec01: {}",
+                    Status::deadline_exceeded("stream")
+                )),
+                m::EC_SHARD_COPY_TIMEOUT,
+            ),
+            (
+                Status::internal(
+                    "VolumeEcShardsCopy volume 7: failed to copy /d/7.ec01 file: CopyFile not found ec volume id 7",
+                ),
+                m::EC_SHARD_COPY_SOURCE_NOT_FOUND,
+            ),
+            (
+                Status::not_found("volume 7"),
+                m::EC_SHARD_COPY_SOURCE_NOT_FOUND,
+            ),
+            (
+                Status::failed_precondition("VolumeEcShardsCopy volume 7: source .ecx is 0 bytes"),
+                m::EC_SHARD_COPY_EMPTY_INDEX,
+            ),
+            (Status::internal("no space left"), m::EC_SHARD_COPY_NO_SPACE),
+            (
+                Status::internal("write 7.ec01.copying: No space left on device (os error 28)"),
+                m::EC_SHARD_COPY_NO_SPACE,
+            ),
+            (
+                Status::deadline_exceeded("stream"),
+                m::EC_SHARD_COPY_TIMEOUT,
+            ),
+            (
+                Status::internal("copy 7.ec01: deadline has elapsed"),
+                m::EC_SHARD_COPY_TIMEOUT,
+            ),
+            (
+                Status::unknown("context deadline exceeded"),
+                m::EC_SHARD_COPY_TIMEOUT,
+            ),
+            (
+                Status::internal("write 7.ec01.copying: Input/output error (os error 5)"),
+                m::EC_SHARD_COPY_IO_ERROR,
+            ),
+            (
+                Status::failed_precondition("copied shards are encode run 1 but /d mounts run 2"),
+                m::EC_SHARD_COPY_OTHER,
+            ),
+        ];
+        for (status, want) in cases {
+            assert_eq!(ec_shard_copy_failure_reason(&status), want, "{status:?}");
+        }
+    }
 
     fn loc(dir: &str, idx_dir: &str, shard_count: usize, has_ecx: bool) -> LocInfo {
         LocInfo {
@@ -13250,6 +13412,150 @@ mod tests {
         assert!(err.message().contains("is being copied"), "{}", err.message());
     }
 
+    #[tokio::test]
+    async fn test_handlers_reject_a_collection_that_leaves_the_volume_dir() {
+        use volume_server_pb::*;
+        let (service, _tmp) = make_local_service_with_volume("collection_check", None);
+        for collection in ["..", "../outside", "a/b", "a\\b"] {
+            let c = || collection.to_string();
+            let errs = [
+                (
+                    "allocate_volume",
+                    service
+                        .allocate_volume(Request::new(AllocateVolumeRequest {
+                            volume_id: 7,
+                            collection: c(),
+                            ..Default::default()
+                        }))
+                        .await
+                        .err(),
+                ),
+                (
+                    "volume_mount",
+                    service
+                        .volume_mount(Request::new(VolumeMountRequest {
+                            volume_id: 7,
+                            collection: Some(c()),
+                            ..Default::default()
+                        }))
+                        .await
+                        .err(),
+                ),
+                (
+                    "volume_copy",
+                    service
+                        .volume_copy(Request::new(VolumeCopyRequest {
+                            volume_id: 7,
+                            collection: c(),
+                            ..Default::default()
+                        }))
+                        .await
+                        .err(),
+                ),
+                (
+                    "volume_ec_shards_rebuild",
+                    service
+                        .volume_ec_shards_rebuild(Request::new(VolumeEcShardsRebuildRequest {
+                            volume_id: 7,
+                            collection: c(),
+                            ..Default::default()
+                        }))
+                        .await
+                        .err(),
+                ),
+                (
+                    "volume_ec_shards_copy",
+                    service
+                        .volume_ec_shards_copy(Request::new(VolumeEcShardsCopyRequest {
+                            volume_id: 7,
+                            collection: c(),
+                            ..Default::default()
+                        }))
+                        .await
+                        .err(),
+                ),
+                (
+                    "volume_ec_shards_delete",
+                    service
+                        .volume_ec_shards_delete(Request::new(VolumeEcShardsDeleteRequest {
+                            volume_id: 7,
+                            collection: c(),
+                            full_teardown: true,
+                            ..Default::default()
+                        }))
+                        .await
+                        .err(),
+                ),
+                (
+                    "volume_ec_shards_mount",
+                    service
+                        .volume_ec_shards_mount(Request::new(VolumeEcShardsMountRequest {
+                            volume_id: 7,
+                            collection: c(),
+                            shard_ids: vec![0],
+                            ..Default::default()
+                        }))
+                        .await
+                        .err(),
+                ),
+                (
+                    "volume_ec_shards_to_volume",
+                    service
+                        .volume_ec_shards_to_volume(Request::new(VolumeEcShardsToVolumeRequest {
+                            volume_id: 7,
+                            collection: c(),
+                            from_staged: true,
+                            ..Default::default()
+                        }))
+                        .await
+                        .err(),
+                ),
+            ];
+            for (name, err) in errs {
+                let err = err.unwrap_or_else(|| panic!("{name}({collection:?}) succeeded"));
+                assert_eq!(
+                    err.code(),
+                    tonic::Code::InvalidArgument,
+                    "{name}({collection:?})"
+                );
+                assert!(
+                    err.message().contains("invalid collection"),
+                    "{name}({collection:?}): {}",
+                    err.message()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_volume_copy_rejects_a_source_collection_that_leaves_the_volume_dir() {
+        let (source_service, _source_tmp) = make_local_service_with_volume("a\\b", None);
+        let (port, _shutdown) = serve_source(source_service).await;
+        let (dest_service, _dest_tmp) = make_local_service_with_volume("", None);
+        dest_service
+            .state
+            .store
+            .write()
+            .unwrap()
+            .delete_volume(VolumeId(1), false, false, false)
+            .unwrap();
+
+        let err = dest_service
+            .volume_copy(Request::new(volume_server_pb::VolumeCopyRequest {
+                volume_id: 1,
+                source_data_node: format!("127.0.0.1:1.{}", port),
+                ..Default::default()
+            }))
+            .await
+            .err()
+            .expect("copy from a source reporting a path collection succeeded");
+        assert!(
+            err.message().contains("invalid collection"),
+            "{}",
+            err.message()
+        );
+    }
+
     /// The staged adoption renames .copying files into place and mounts, so
     /// it holds the copy claim for the whole span — Go's adoptStagedVolume.
     #[tokio::test]
@@ -14752,6 +15058,7 @@ mod tests {
                 file_ids: vec![fid.to_string()],
                 skip_cookie_check,
                 fsync: false,
+                skip_replica_check: false,
             }))
             .await
             .unwrap()
@@ -14759,6 +15066,24 @@ mod tests {
         assert_eq!(resp.results.len(), 1, "{:?}", resp.results);
         let r = &resp.results[0];
         (r.status, r.error.clone())
+    }
+
+    #[tokio::test]
+    async fn batch_delete_in_maintenance_answers_like_go() {
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        service.state.maintenance.store(true, Ordering::Relaxed);
+        let fid = needle::FileId::new(VolumeId(1), NeedleId(1), Cookie(1));
+        let err = service
+            .batch_delete(Request::new(volume_server_pb::BatchDeleteRequest {
+                file_ids: vec![fid.to_string()],
+                skip_cookie_check: true,
+                fsync: false,
+                skip_replica_check: false,
+            }))
+            .await
+            .expect_err("a server in maintenance mode must refuse a batch delete");
+        assert_eq!(err.code(), tonic::Code::Unknown);
+        assert!(err.message().contains("is in maintenance mode"), "{err}");
     }
 
     /// A batch delete only needs the needle's cookie, which is stored in the
@@ -14805,6 +15130,120 @@ mod tests {
         );
     }
 
+    /// Go's TestBatchDelete_WaitsForEveryReplica: a replica the master no
+    /// longer lists would miss the delete, so the delete waits for it.
+    #[tokio::test]
+    async fn test_batch_delete_waits_for_every_replica() {
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        {
+            let mut store = service.state.store.write().unwrap();
+            store
+                .add_volume(
+                    VolumeId(2),
+                    DiskType::HardDrive,
+                    &VolumeSpec {
+                        replica_placement: Some(
+                            crate::storage::super_block::ReplicaPlacement::from_string("001")
+                                .unwrap(),
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut n = Needle {
+                id: NeedleId(1),
+                cookie: Cookie(0x3344),
+                data: b"hello".to_vec(),
+                data_size: 5,
+                ..Needle::default()
+            };
+            store
+                .write_volume_needle(VolumeId(2), &mut n, false)
+                .unwrap();
+            for id in [2, 3] {
+                let mut n = Needle {
+                    id: NeedleId(id),
+                    cookie: Cookie(0x3344),
+                    data: b"hello".to_vec(),
+                    data_size: 5,
+                    ..Needle::default()
+                };
+                store
+                    .write_volume_needle(VolumeId(2), &mut n, false)
+                    .unwrap();
+            }
+        }
+
+        let urls = Arc::new(std::sync::Mutex::new(vec!["127.0.0.1:1"]));
+        let min_writable_copies = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        *service.state.current_master_url.write().await =
+            crate::server::handlers::tests::spawn_lookup_master({
+                let urls = urls.clone();
+                let min_writable_copies = min_writable_copies.clone();
+                move |vid| {
+                    let locations = urls
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|url| master_pb::Location {
+                            url: url.to_string(),
+                            ..Default::default()
+                        })
+                        .collect();
+                    let mut answer =
+                        crate::server::handlers::tests::lookup_answer(vid, locations, "");
+                    answer.volume_id_locations[0].min_writable_copies =
+                        min_writable_copies.load(std::sync::atomic::Ordering::SeqCst);
+                    Ok(answer)
+                }
+            })
+            .await;
+
+        let service = &service;
+        let delete = |id: u64| async move {
+            let fid = needle::FileId::new(VolumeId(2), NeedleId(id), Cookie(0x3344)).to_string();
+            let resp = service
+                .batch_delete(Request::new(volume_server_pb::BatchDeleteRequest {
+                    file_ids: vec![fid],
+                    skip_cookie_check: true,
+                    fsync: false,
+                    skip_replica_check: id == 3,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(resp.results.len(), 1, "{:?}", resp.results);
+            (resp.results[0].status, resp.results[0].error.clone())
+        };
+
+        let (status, error) = delete(1).await;
+        assert_eq!(status, 503, "{error}");
+        assert!(error.contains("replication copy count"), "{error}");
+        {
+            let store = service.state.store.read().unwrap();
+            let (_, v) = store.find_volume(VolumeId(2)).unwrap();
+            let mut n = Needle {
+                id: NeedleId(1),
+                ..Needle::default()
+            };
+            v.read_needle(&mut n)
+                .expect("needle deleted while a replica was offline");
+        }
+
+        let (status, error) = delete(3).await;
+        assert_eq!(status, 202, "a delete skipping the replica check: {error}");
+
+        urls.lock().unwrap().push("127.0.0.2:8080");
+        let (status, error) = delete(1).await;
+        assert_eq!(status, 202, "{error}");
+
+        // a volume grown degraded is complete with the copies the master asks for
+        urls.lock().unwrap().pop();
+        min_writable_copies.store(1, std::sync::atomic::Ordering::SeqCst);
+        let (status, error) = delete(2).await;
+        assert_eq!(status, 202, "{error}");
+    }
+
     /// Go's TestBatchDeleteFsyncsOnlyWhenAsked.
     #[tokio::test]
     async fn test_batch_delete_fsyncs_only_when_asked() {
@@ -14836,6 +15275,7 @@ mod tests {
                     file_ids: vec![fid.to_string()],
                     skip_cookie_check: true,
                     fsync,
+                    skip_replica_check: false,
                 }))
                 .await
                 .unwrap()
@@ -16023,6 +16463,7 @@ mod tests {
                 file_ids: vec![fid.to_string()],
                 skip_cookie_check: false,
                 fsync: false,
+                skip_replica_check: false,
             }))
             .await
             .unwrap()
@@ -16036,6 +16477,100 @@ mod tests {
                 i
             );
         }
+    }
+
+    // The retry goes to the holder that answered the read deleted, not to the
+    // first holder that takes a delete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_batch_delete_forwards_to_the_holder_reading_the_ec_needle_deleted() {
+        let (peer, peer_tmp) = make_service_with_two_disk_complete_ec_volume(7068);
+        let vid = VolumeId(7068);
+        let idx_dir = peer_tmp.path().join("data1");
+        let mut index_only = Vec::new();
+        for _ in 0..2 {
+            let (service, tmp) = make_local_service_with_volume("", None);
+            for name in ["7068.ecx", "7068.ecj", "7068.vif", "7068.ec13"] {
+                std::fs::copy(idx_dir.join(name), tmp.path().join(name)).unwrap();
+            }
+            service
+                .volume_ec_shards_mount(Request::new(
+                    volume_server_pb::VolumeEcShardsMountRequest {
+                        volume_id: 7068,
+                        collection: String::new(),
+                        shard_ids: vec![13],
+                        source_disk_type: String::new(),
+                        recover_missing_index: false,
+                    },
+                ))
+                .await
+                .unwrap();
+            index_only.push((service, tmp));
+        }
+        let (service, _tmp) = index_only.remove(0);
+        let (unreadable, _unreadable_tmp) = index_only.remove(0);
+
+        peer.state
+            .store
+            .write()
+            .unwrap()
+            .find_ec_volume_mut(vid)
+            .unwrap()
+            .journal_delete(NeedleId(3))
+            .unwrap();
+        let peer_state = peer.state.clone();
+        let unreadable_state = unreadable.state.clone();
+        let (port, _shutdown) = serve_source(peer).await;
+        let peer_addr = format!("127.0.0.1:{port}.{port}");
+        let (uport, _ushutdown) = serve_source(unreadable).await;
+        let unreadable_addr = format!("127.0.0.1:{uport}.{uport}");
+        {
+            let store = service.state.store.read().unwrap();
+            let ecv = store.find_ec_volume(vid).unwrap();
+            let (_, _, intervals) = ecv.locate_needle(NeedleId(3)).unwrap().unwrap();
+            let (primary, _) = ecv.interval_to_shard_id_and_offset(&intervals[0]);
+            ecv.merge_shard_locations(
+                (0u8..14)
+                    .map(|sid| {
+                        if sid == primary {
+                            (sid, vec![unreadable_addr.clone(), peer_addr.clone()])
+                        } else {
+                            (sid, vec![peer_addr.clone()])
+                        }
+                    })
+                    .collect(),
+            );
+        }
+
+        let fid = needle::FileId::new(vid, NeedleId(3), Cookie(3));
+        let resp = service
+            .batch_delete(Request::new(volume_server_pb::BatchDeleteRequest {
+                file_ids: vec![fid.to_string()],
+                skip_cookie_check: false,
+                fsync: false,
+                skip_replica_check: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.results[0].status, 404, "{:?}", resp.results);
+        {
+            let store = peer_state.store.read().unwrap();
+            for (i, ec_vol) in store.find_all_ec_volumes(vid).into_iter().enumerate() {
+                assert!(
+                    ec_vol.is_needle_deleted(NeedleId(3)),
+                    "peer copy {} still serves the deleted needle",
+                    i
+                );
+            }
+        }
+        let store = unreadable_state.store.read().unwrap();
+        assert!(
+            !store
+                .find_ec_volume(vid)
+                .unwrap()
+                .is_needle_deleted(NeedleId(3)),
+            "the delete went to the holder that could not read the shard"
+        );
     }
 
     #[tokio::test]
@@ -16509,21 +17044,22 @@ mod tests {
         // The .idx sits beside the .dat. It keeps the .ecx rows the .dat holds
         // and tombstones each journaled one once, however often it was journaled.
         let mut expected_idx = ecx[..2 * NEEDLE_MAP_ENTRY_SIZE].to_vec();
-        crate::storage::idx::write_index_entry(
-            &mut expected_idx,
-            NeedleId(1),
-            Offset::default(),
-            TOMBSTONE_FILE_SIZE,
-        )
-        .unwrap();
+        for id in [1, 3] {
+            crate::storage::idx::write_index_entry(
+                &mut expected_idx,
+                NeedleId(id),
+                Offset::default(),
+                TOMBSTONE_FILE_SIZE,
+            )
+            .unwrap();
+        }
         assert_eq!(
             std::fs::read(format!("{data}/1.idx")).unwrap(),
             expected_idx
         );
         assert!(!std::path::Path::new(&format!("{idx}/1.idx")).exists());
 
-        // Needle 1 is still in the .dat, so it counts as garbage; needle 3 is not.
-        assert_decoded_volume(&service, (2, 1), &[2], &[1, 3]);
+        assert_decoded_volume(&service, (2, 2), &[2], &[1, 3]);
     }
 
     /// Collected journals land in the idx dir even when the .ecx is beside the
@@ -16543,13 +17079,21 @@ mod tests {
             size_before_needle_3
         );
         assert_decoded_volume(&service, (2, 0), &[1, 2], &[3]);
+
+        // the cut tail needle is the largest id the decode erased
+        let store = service.state.store.read().unwrap();
+        let vi = store.find_volume(VolumeId(1)).unwrap().1.volume_info();
+        assert_eq!(
+            (vi.vacuumed_max_file_key, vi.vacuumed_compaction_revision),
+            (3, 1)
+        );
     }
 
     /// A tail needle tombstoned in the .ecx itself (Go's RebuildEcxFile) is cut
-    /// from the .dat the same way, so its row must not survive either, even
-    /// when compaction fails.
+    /// from the .dat the same way, so its row loses its offset too, even when
+    /// compaction fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_volume_ec_shards_to_volume_drops_sealed_tail_tombstone() {
+    async fn test_volume_ec_shards_to_volume_cuts_sealed_tail_tombstone() {
         let (service, _tmp, data, idx, size_before_needle_3) =
             make_split_idx_ec_decode_service(&[], false).await;
         let ecx_path = format!("{idx}/1.ecx");
@@ -16569,11 +17113,19 @@ mod tests {
             std::fs::metadata(format!("{data}/1.dat")).unwrap().len(),
             size_before_needle_3
         );
+        let mut expected_idx = ecx[..2 * NEEDLE_MAP_ENTRY_SIZE].to_vec();
+        crate::storage::idx::write_index_entry(
+            &mut expected_idx,
+            NeedleId(3),
+            Offset::default(),
+            TOMBSTONE_FILE_SIZE,
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read(format!("{data}/1.idx")).unwrap(),
-            ecx[..2 * NEEDLE_MAP_ENTRY_SIZE]
+            expected_idx
         );
-        assert_decoded_volume(&service, (2, 0), &[1, 2], &[3]);
+        assert_decoded_volume(&service, (2, 1), &[1, 2], &[3]);
     }
 
     /// Go compacts the decoded volume (CompactVolumeFiles), so needles deleted
@@ -16612,7 +17164,35 @@ mod tests {
             [2, 3]
         );
         assert!(idx_rows.iter().all(|(_, size)| !size.is_deleted()));
-        assert_eq!(vifs(), vifs_before, "the EC .vif is left alone");
+        // the compaction is a vacuum: it records what it could erase
+        let vif_fields = |vifs: [Option<Vec<u8>>; 2]| {
+            vifs.map(|vif| {
+                vif.map(|vif| {
+                    let mut v: serde_json::Value = serde_json::from_slice(&vif).unwrap();
+                    let obj = v.as_object_mut().unwrap();
+                    let record = (
+                        obj.remove("vacuumedMaxFileKey"),
+                        obj.remove("vacuumedCompactionRevision"),
+                    );
+                    obj.remove("bytesOffset");
+                    (v, record)
+                })
+            })
+        };
+        let (after, before) = (vif_fields(vifs()), vif_fields(vifs_before));
+        for (after, before) in after.iter().zip(before.iter()) {
+            assert_eq!(
+                after.as_ref().map(|(v, _)| v),
+                before.as_ref().map(|(v, _)| v),
+                "the EC .vif is left alone"
+            );
+            if let Some((_, record)) = after {
+                assert_eq!(
+                    record,
+                    &(Some(serde_json::json!("3")), Some(serde_json::json!(1)))
+                );
+            }
+        }
 
         assert_decoded_volume(&service, (2, 0), &[2, 3], &[1]);
     }
@@ -17135,6 +17715,7 @@ mod tests {
                 file_ids: vec!["1,b00003344".to_string()],
                 skip_cookie_check: false,
                 fsync: false,
+                skip_replica_check: false,
             })
         };
 
@@ -17185,6 +17766,7 @@ mod tests {
                     file_ids: vec!["2,b00003344".to_string()],
                     skip_cookie_check,
                     fsync: false,
+                    skip_replica_check: false,
                 }))
                 .await
                 .unwrap()

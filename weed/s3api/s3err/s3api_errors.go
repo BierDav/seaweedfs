@@ -61,6 +61,7 @@ const (
 	ErrNoSuchKey
 	ErrNoSuchVersion
 	ErrNoSuchUpload
+	ErrNoSuchPart
 	ErrInvalidBucketName
 	ErrInvalidBucketState
 	ErrInvalidDigest
@@ -180,6 +181,9 @@ const (
 	// The request's snapshot changed during a conditional write; clients can retry.
 	ErrConditionalRequestConflict
 	ErrNoSuchPublicAccessBlockConfiguration
+	// An AccessControlPolicy body that does not validate against the S3
+	// schema, such as a grant whose Permission is missing or unknown.
+	ErrMalformedACL
 )
 
 // Error message constants for checksum validation
@@ -341,6 +345,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrNoSuchUpload: {
 		Code:           "NoSuchUpload",
 		Description:    "The specified multipart upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.",
+		HTTPStatusCode: http.StatusNotFound,
+	},
+	ErrNoSuchPart: {
+		Code:           "NoSuchPart",
+		Description:    "The specified part does not exist. The part may not have been uploaded.",
 		HTTPStatusCode: http.StatusNotFound,
 	},
 	ErrInternalError: {
@@ -711,17 +720,17 @@ var errorCodeResponse = map[ErrorCode]APIError{
 
 	// SSE-KMS error responses
 	ErrKMSKeyNotFound: {
-		Code:           "KMSKeyNotFoundException",
+		Code:           "KMS.NotFoundException",
 		Description:    "The specified KMS key does not exist.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrKMSAccessDenied: {
-		Code:           "KMSAccessDeniedException",
+		Code:           "AccessDenied",
 		Description:    "Access denied to the specified KMS key.",
 		HTTPStatusCode: http.StatusForbidden,
 	},
 	ErrKMSDisabled: {
-		Code:           "KMSKeyDisabledException",
+		Code:           "KMS.DisabledException",
 		Description:    "The specified KMS key is disabled.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
@@ -777,6 +786,12 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Code:           "NoSuchPublicAccessBlockConfiguration",
 		Description:    "The public access block configuration was not found",
 		HTTPStatusCode: http.StatusNotFound,
+	},
+
+	ErrMalformedACL: {
+		Code:           "MalformedACLError",
+		Description:    "The XML you provided was not well-formed or did not validate against our published schema.",
+		HTTPStatusCode: http.StatusBadRequest,
 	},
 }
 

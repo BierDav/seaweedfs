@@ -13,6 +13,7 @@ import (
 	"path"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -140,21 +141,23 @@ func peerStringOrEmpty(p *string) string {
 }
 
 // connectToFiler retries the filer handshake, returning the cluster's cipher
-// setting and bucket root.
+// setting and bucket root, and adopts the filer's digest.
 func connectToFiler(option *MountOptions) (filerAddresses []pb.ServerAddress, grpcDialOption grpc.DialOption, cipher bool, bucketRootPath string, ok bool) {
 	// try to connect to filer
 	filerAddresses = pb.ServerAddresses(*option.filer).ToAddresses()
 	util.LoadSecurityConfiguration()
 	grpcDialOption = security.LoadClientTLS(util.GetViper(), "grpc.client")
 	var err error
+	var digest string
 	for i := 0; i < 10; i++ {
-		err = pb.WithOneOfGrpcFilerClients(false, filerAddresses, grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		err = pb.WithOneOfGrpcFilerClients(false, filerAddresses, grpcDialOption, mountFilerTokenSource(option), func(client filer_pb.SeaweedFilerClient) error {
 			resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
 			if err != nil {
 				return fmt.Errorf("get filer grpc address %v configuration: %w", filerAddresses, err)
 			}
 			cipher = resp.Cipher
 			bucketRootPath = resp.DirBuckets
+			digest = resp.Digest
 			return nil
 		})
 		if err == nil {
@@ -168,15 +171,99 @@ func connectToFiler(option *MountOptions) (filerAddresses []pb.ServerAddress, gr
 		glog.Errorf("failed to talk to filer %v: %v", filerAddresses, err)
 		return nil, nil, false, "", false
 	}
+	if err = util.AdoptFilerDigest(*option.filer, digest); err != nil {
+		glog.Errorf("%v", err)
+		return nil, nil, false, "", false
+	}
 	if bucketRootPath == "" {
 		bucketRootPath = "/buckets"
 	}
 	return filerAddresses, grpcDialOption, cipher, bucketRootPath, true
 }
 
+// mountFilerTokenSource reads -filer.tokenFile for each filer call, or is nil
+// without it so the mount keeps its existing credentials.
+func mountFilerTokenSource(option *MountOptions) security.FilerTokenSource {
+	if option.filerTokenFile == nil || *option.filerTokenFile == "" {
+		return nil
+	}
+	return security.FilerTokenFile(util.ResolvePath(*option.filerTokenFile))
+}
+
+// hasExtraMountOption reports whether the -o options name the mount option.
+func hasExtraMountOption(option *MountOptions, name string) bool {
+	for _, opt := range option.extraOptions {
+		for _, token := range strings.Split(opt, ",") {
+			if strings.TrimSpace(token) == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// mountFlagOptions are the generic mount options, by the flag of the kernel's
+// mount each one sets or clears. relatime is left out: the kernel uses it
+// unless noatime or strictatime is set, so the option changes nothing.
+var mountFlagOptions = map[string]struct {
+	flag string
+	set  bool
+}{
+	"ro": {"ro", true}, "rw": {"ro", false},
+	"nosuid": {"nosuid", true}, "suid": {"nosuid", false},
+	"nodev": {"nodev", true}, "dev": {"nodev", false},
+	"noexec": {"noexec", true}, "exec": {"noexec", false},
+	"sync": {"sync", true}, "async": {"sync", false},
+	"dirsync": {"dirsync", true},
+	"noatime": {"noatime", true}, "atime": {"noatime", false},
+	"nodiratime": {"nodiratime", true}, "diratime": {"nodiratime", false},
+	"strictatime": {"strictatime", true}, "nostrictatime": {"strictatime", false},
+	"lazytime": {"lazytime", true}, "nolazytime": {"lazytime", false},
+	"nosymfollow": {"nosymfollow", true}, "symfollow": {"nosymfollow", false},
+}
+
+// kernelMountFlags returns the generic flags, sorted, that the kernel's mount
+// gets from the options go-fuse mounts with. fusermount3 and go-fuse's direct
+// mount both start from nosuid and nodev and apply the options in order, so a
+// later option wins: -readOnly adds "ro" before the -o options, and with
+// -o rw the mount is read-write.
+func kernelMountFlags(options []string) []string {
+	set := map[string]bool{"nosuid": true, "nodev": true}
+	for _, option := range options {
+		if o, ok := mountFlagOptions[option]; ok {
+			set[o.flag] = o.set
+		}
+	}
+	flags := make([]string, 0, len(set))
+	for flag, on := range set {
+		if on {
+			flags = append(flags, flag)
+		}
+	}
+	sort.Strings(flags)
+	return flags
+}
+
+// checkFilerTokenFile refuses options a filer token cannot serve. A filer
+// refuses MountRegister, MountList and distributed locks to a scoped token,
+// so peer chunk sharing and -dlm would fail at run time instead of at start.
+func checkFilerTokenFile(option *MountOptions) error {
+	if option.filerTokenFile == nil || *option.filerTokenFile == "" {
+		return nil
+	}
+	if option.peerEnabled != nil && *option.peerEnabled {
+		return fmt.Errorf("-filer.tokenFile cannot be used with -peer.enable: the filer refuses MountRegister and MountList to scoped tokens")
+	}
+	if option.distributedLock != nil && *option.distributedLock {
+		return fmt.Errorf("-filer.tokenFile cannot be used with -dlm: the filer refuses distributed locks to scoped tokens")
+	}
+	return nil
+}
+
 // fileSystemParams are the pieces of a mount that each platform works out for
 // itself: where it is attached, and whose identity the entries carry.
 type fileSystemParams struct {
+	sseS3Reader      *mount.SSES3Reader
 	dir              string
 	mountRoot        string
 	filerAddresses   []pb.ServerAddress
@@ -191,6 +278,9 @@ type fileSystemParams struct {
 	chunkSizeLimitMB int
 	cacheDirForRead  string
 	cacheDirForWrite string
+	cacheMinFree     *util.MinFreeSpace // the parsed -cacheMinFreeSpace
+	takeover         bool               // taking a live mount over: cache directories of its own
+	kernelMountFlags []string           // the generic flags of the kernel's mount (kernelMountFlags)
 
 	// eagerFilerCreate persists a created file's entry at create time rather
 	// than at flush. A platform sets it when it cannot run the flush before
@@ -205,12 +295,15 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 		readerCacheSizeMB = *option.readerCacheSizeMB
 	}
 	return mount.NewSeaweedFileSystem(&mount.Option{
+		SSES3Reader:                 p.sseS3Reader,
 		MountDirectory:              p.dir,
 		FilerAddresses:              p.filerAddresses,
 		GrpcDialOption:              p.grpcDialOption,
 		FilerSigningKey:             security.SigningKey(util.GetViper().GetString("jwt.filer_signing.key")),
 		FilerSigningExpiresAfterSec: util.GetViper().GetInt("jwt.filer_signing.expires_after_seconds"),
+		FilerTokenSource:            mountFilerTokenSource(option),
 		FilerMountRootPath:          p.mountRoot,
+		VolumeReadAuth:              option.volumeReadAuth != nil && *option.volumeReadAuth,
 		Collection:                  *option.collection,
 		Replication:                 *option.replication,
 		TtlSec:                      int32(*option.ttlSec),
@@ -221,6 +314,8 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 		ReaderCacheSizeMB:           readerCacheSizeMB,
 		CacheDirForRead:             p.cacheDirForRead,
 		CacheSizeMBForRead:          *option.cacheSizeMBForRead,
+		CacheMinFreeSpace:           p.cacheMinFree,
+		Takeover:                    p.takeover,
 		CacheDirForWrite:            p.cacheDirForWrite,
 		WriteBufferSizeMB:           *option.writeBufferSizeMB,
 		CacheMetaTTlSec:             *option.cacheMetaTtlSec,
@@ -239,13 +334,18 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 		UidGidMapper:                p.uidGidMapper,
 		IncludeSystemEntries:        *option.includeSystemEntries,
 		DefaultPermissions:          *option.defaultPermissions,
+		KernelMountFlags:            p.kernelMountFlags,
+		KernelAllowOther:            *option.allowOthers || hasExtraMountOption(option, "allow_other"),
+		KernelDefaultPermissions:    *option.defaultPermissions || hasExtraMountOption(option, "default_permissions"),
 		DisableXAttr:                *option.disableXAttr,
 		IsMacOs:                     runtime.GOOS == "darwin",
 		MetadataFlushSeconds:        *option.metadataFlushSeconds,
 		DirIdleEvictSec:             *option.dirIdleEvictSec,
 		EnableDistributedLock:       option.distributedLock != nil && *option.distributedLock,
+		ConcurrentWriteMerge:        option.concurrentWriteMerge != nil && *option.concurrentWriteMerge,
 		WritebackCache:              option.writebackCache != nil && *option.writebackCache,
-		EagerFilerCreate:            p.eagerFilerCreate,
+		NfsExport:                   option.nfsExport != nil && *option.nfsExport,
+		EagerFilerCreate:            p.eagerFilerCreate || (option.nfsExport != nil && *option.nfsExport && (option.writebackCache == nil || !*option.writebackCache)),
 		PosixDirNlink:               option.posixDirNlink != nil && *option.posixDirNlink,
 		AccessReport:                option.accessReport != nil && *option.accessReport,
 		AccessReportInterval:        *option.accessReportInterval,
@@ -351,6 +451,19 @@ func resolveMountRoot(filerMountRootPath string) string {
 	return mountRoot
 }
 
+// parseCacheMinFreeSpace reads -cacheMinFreeSpace, written like the volume
+// server's -minFreeSpace.
+func parseCacheMinFreeSpace(option *MountOptions) (*util.MinFreeSpace, error) {
+	if option.cacheMinFreeSpace == nil {
+		return nil, nil
+	}
+	minFreeSpace, err := util.ParseMinFreeSpace(*option.cacheMinFreeSpace)
+	if err != nil {
+		return nil, fmt.Errorf("cacheMinFreeSpace %q: want a percentage like 1 or a size like 10GiB", *option.cacheMinFreeSpace)
+	}
+	return minFreeSpace, nil
+}
+
 // resolveCacheDirs falls back to the read cache when no write cache is set.
 func resolveCacheDirs(option *MountOptions) (string, string) {
 	cacheDirForRead := util.ResolvePath(*option.cacheDirForRead)
@@ -399,6 +512,7 @@ func configureMountMemory(option *MountOptions) error {
 		}
 		if *option.memoryLimitMB > 0 {
 			debug.SetMemoryLimit(*option.memoryLimitMB << 20)
+			glog.V(0).Infof("Go memory limit: %d MiB from -memoryLimitMB", *option.memoryLimitMB)
 		}
 	}
 	return nil

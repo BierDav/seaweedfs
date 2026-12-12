@@ -10,6 +10,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 )
 
 // putBucketMiscConfigMaxBodyBytes caps the request body of the configuration
@@ -37,15 +38,6 @@ type notificationConfigurationResponse struct {
 type accelerateConfigurationRequest struct {
 	XMLName xml.Name `xml:"AccelerateConfiguration"`
 	Status  string   `xml:"Status"`
-}
-
-type notificationConfigurationRequest struct {
-	XMLName     xml.Name   `xml:"NotificationConfiguration"`
-	Topics      []struct{} `xml:"TopicConfiguration"`
-	Queues      []struct{} `xml:"QueueConfiguration"`
-	Functions   []struct{} `xml:"CloudFunctionConfiguration"`
-	EventBridge []struct{} `xml:"EventBridgeConfiguration"`
-	Unknown     []struct{} `xml:",any"`
 }
 
 // GetBucketPolicyStatusHandler reports whether the bucket policy grants public access.
@@ -169,9 +161,11 @@ func (s3a *S3ApiServer) PutBucketAccelerateConfigurationHandler(w http.ResponseW
 	}
 }
 
-// PutBucketNotificationConfigurationHandler accepts an empty configuration, the
-// one GetBucketNotificationConfigurationHandler always reports; any destination
-// is not implemented.
+// PutBucketNotificationConfigurationHandler stores the bucket's notification
+// configuration. Every destination must resolve to an operator-defined target
+// that allows this bucket and, unless x-amz-skip-destination-validation is
+// true, ack an s3:TestEvent on its topic; an empty configuration removes the
+// stored one.
 // https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketNotificationConfiguration.html
 func (s3a *S3ApiServer) PutBucketNotificationConfigurationHandler(w http.ResponseWriter, r *http.Request) {
 	bucket, _ := s3_constants.GetBucketAndObject(r)
@@ -181,21 +175,69 @@ func (s3a *S3ApiServer) PutBucketNotificationConfigurationHandler(w http.Respons
 	}
 
 	defer r.Body.Close()
-	body, err := readRequestBody(r, putBucketMiscConfigMaxBodyBytes)
+	body, err := readRequestBody(r, s3notification.MaxConfigurationSize)
 	if err != nil {
-		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+		if errors.Is(err, errRequestBodyTooLarge) {
+			s3err.WriteErrorResponse(w, r, s3err.ErrEntityTooLarge)
+		} else {
+			s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+		}
 		return
 	}
-	var cfg notificationConfigurationRequest
-	if err := xml.Unmarshal(body, &cfg); err != nil || len(cfg.Unknown) > 0 {
-		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+	// The header only skips the test event; registry checks always run.
+	skipTestEvent, ok := parseSkipDestinationValidation(r)
+	if !ok {
+		s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, "Invalid value for header "+s3_constants.AmzSkipDestinationValidation)
 		return
 	}
-	if len(cfg.Topics)+len(cfg.Queues)+len(cfg.Functions)+len(cfg.EventBridge) > 0 {
-		s3err.WriteErrorResponse(w, r, s3err.ErrNotImplemented)
+
+	config, err := s3notification.ParseConfiguration(body)
+	if err == nil {
+		err = config.ValidateDestinations(s3a.notificationTargetRegistry(), bucket)
+	}
+	if err != nil {
+		var configErr *s3notification.ConfigError
+		if errors.As(err, &configErr) {
+			s3err.WriteErrorResponseWithMessage(w, r, configErr.Code, configErr.Message)
+		} else {
+			s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+		}
+		return
+	}
+
+	if !skipTestEvent {
+		if failed := s3a.sendNotificationTestEvents(r, bucket, config); len(failed) > 0 {
+			s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, "Unable to validate the following destination configurations: "+strings.Join(failed, ", "))
+			return
+		}
+	}
+
+	var stored []byte
+	if len(config.Rules) > 0 {
+		stored = body
+	}
+	if errCode := s3a.updateBucketConfig(bucket, func(c *BucketConfig) error {
+		c.NotificationXML = stored
+		return nil
+	}); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
 	writeSuccessResponseEmpty(w, r)
+}
+
+// parseSkipDestinationValidation reads x-amz-skip-destination-validation; ok is
+// false for a value other than true or false.
+func parseSkipDestinationValidation(r *http.Request) (skip bool, ok bool) {
+	switch v := r.Header.Get(s3_constants.AmzSkipDestinationValidation); {
+	case v == "":
+		return false, true
+	case strings.EqualFold(v, "true"):
+		return true, true
+	case strings.EqualFold(v, "false"):
+		return false, true
+	}
+	return false, false
 }
 
 // GetBucketLoggingHandler returns an empty BucketLoggingStatus (logging disabled).
@@ -209,13 +251,22 @@ func (s3a *S3ApiServer) GetBucketLoggingHandler(w http.ResponseWriter, r *http.R
 	writeSuccessResponseXML(w, r, bucketLoggingStatusResponse{})
 }
 
-// GetBucketNotificationConfigurationHandler returns an empty configuration; SeaweedFS
-// has no bucket event notifications, and AWS answers an unconfigured bucket the same way.
+// GetBucketNotificationConfigurationHandler returns the stored configuration
+// exactly as it was PUT, or an empty one, as AWS answers an unconfigured bucket.
 // https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketNotificationConfiguration.html
 func (s3a *S3ApiServer) GetBucketNotificationConfigurationHandler(w http.ResponseWriter, r *http.Request) {
 	bucket, _ := s3_constants.GetBucketAndObject(r)
 	if err := s3a.checkBucket(r, bucket); err != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, err)
+		return
+	}
+	config, errCode := s3a.getBucketConfig(bucket)
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+	if len(config.NotificationXML) > 0 {
+		writeSuccessResponseXMLBytes(w, r, config.NotificationXML)
 		return
 	}
 	writeSuccessResponseXML(w, r, notificationConfigurationResponse{})
@@ -244,13 +295,12 @@ func (s3a *S3ApiServer) GetBucketWebsiteHandler(w http.ResponseWriter, r *http.R
 }
 
 // listObjectsQueryParams are the query keys a ListObjects/ListObjectsV2 request may
-// carry. x-id is stamped by the AWS SDKs and carries no meaning for the server; the
-// rest of the non-listing keys are what a presigned URL signs into the query string.
+// carry. The non-listing keys are what a presigned URL signs into the query string.
 var listObjectsQueryParams = map[string]bool{
 	"prefix": true, "delimiter": true, "marker": true, "max-keys": true,
 	"encoding-type": true, "list-type": true, "continuation-token": true,
 	"start-after": true, "fetch-owner": true, "expected-bucket-owner": true,
-	"allow-unordered": true, "x-id": true,
+	"allow-unordered": true,
 	// SigV2 presigned URLs.
 	"AWSAccessKeyId": true, "Signature": true, "Expires": true,
 }
@@ -264,13 +314,14 @@ func unroutedBucketSubresource(r *http.Request) (string, bool) {
 }
 
 // unroutedSubresource names a query key that no route claimed, outside the
-// request's own parameters, SigV2 presign keys, and SigV4 presign keys
-// (all "X-Amz-" prefixed).
+// request's own parameters, SigV2 presign keys, and "x-" keys in any case:
+// SigV4 presign keys and the custom parameters S3 ignores (x-id from the AWS
+// SDKs, x-purpose from Elasticsearch).
 func unroutedSubresource(r *http.Request, allowed map[string]bool) (string, bool) {
 	for key := range r.URL.Query() {
 		switch {
-		case allowed[key], strings.HasPrefix(key, "X-Amz-"):
-		case key == "x-id", key == "AWSAccessKeyId", key == "Signature", key == "Expires":
+		case allowed[key], len(key) >= 2 && strings.EqualFold(key[:2], "x-"):
+		case key == "AWSAccessKeyId", key == "Signature", key == "Expires":
 		default:
 			return key, true
 		}
