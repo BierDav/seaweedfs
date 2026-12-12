@@ -1,13 +1,23 @@
-# The SeaweedFS backup fork
+# The SeaweedFS fork
 
 `patched` is the newest SeaweedFS release plus the patches listed in
-`.fork-kit.toml`, both for `weed filer.backup` writing to a local mirror.
+`.fork-kit.toml`:
 
-Every push to `patched` tests the patches, builds `weed` and publishes
-`ghcr.io/bierdav/seaweedfs-backup:<release>-custom.<n>` on the upstream runtime
-image `chrislusf/seaweedfs:<release>` (`custom-release.yml`). `<release>` is the
-newest SeaweedFS release merged into `patched`. The cluster pins the image by
-digest in selfhosted-platform (`manifests/backup/seaweedfs-backup.yaml`).
+- `directory-update` and `superseded-updates` fix `weed filer.backup` writing
+  to a local mirror (no longer deployed).
+- `remote-sync-orphans` is upstream's #13765, not yet in a release:
+  `filer.remote.sync` deletes the remote copy of a file deleted while its
+  upload was in flight. Without it the copy stays on the remote for good, and
+  the filer's lazy remote lookup brings the deleted file back. Drop the patch
+  (and its tests in `custom-release.yml`) once a release contains it.
+
+Every push to `patched` tests the patches, builds `weed` for amd64 and arm64
+and publishes `ghcr.io/bierdav/seaweedfs:<release>-custom.<n>` on the upstream
+runtime image `chrislusf/seaweedfs:<release>` (`custom-release.yml`).
+`<release>` is the newest SeaweedFS release merged into `patched`. The cluster
+pins the image by digest in selfhosted-platform: the `seaweedfs-remote-sync`
+Deployment in `manifests/cluster-services/gdrive-s3.yaml`. Older images remain
+at `ghcr.io/bierdav/seaweedfs-backup`.
 
 ## Keeping up with upstream
 

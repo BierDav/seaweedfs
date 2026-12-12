@@ -5,7 +5,7 @@
 
 [upstream]
 url = "https://github.com/seaweedfs/seaweedfs.git"
-# The newest SeaweedFS release (4.55); the image runs on its runtime image.
+# The newest SeaweedFS release; the image runs on its runtime image.
 track = "release"
 
 [fork]
@@ -32,3 +32,15 @@ paths = [
   "weed/command/filer_backup_superseded_update_test.go",
 ]
 tests = ["go test ./weed/command -run 'TestBackup|TestEventSourceSuperseded|TestIsIgnorable404|TestMetadataProcessor'"]
+
+[[patch]]
+id = "remote-sync-orphans"
+summary = "filer.remote.sync: delete the upload of an entry deleted before its stamp, so a file deleted seconds after it was written leaves no object on the remote for a lazy lookup to bring back (upstream #13765, 03236ad3a; drop once a release contains it)"
+paths = [
+  "weed/command/filer_remote_sync_dir.go",
+  "weed/command/filer_remote_sync_dir_test.go",
+  "weed/command/filer_remote_gateway_buckets.go",
+  "weed/remote_storage/gcs/gcs_storage_client.go",
+  "weed/remote_storage/gcs/gcs_storage_client_test.go",
+]
+tests = ["go test ./weed/command -run 'TestUpdateLocalEntry|TestDeleteEvent'", "go test ./weed/remote_storage/gcs"]
