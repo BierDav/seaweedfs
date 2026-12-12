@@ -67,7 +67,14 @@ const (
 	SeaweedFSMultipartPartsCount     = "X-Seaweedfs-Multipart-Parts-Count"
 	SeaweedFSMultipartPartBoundaries = "X-Seaweedfs-Multipart-Part-Boundaries" // JSON: [{part:1,start:0,end:2,etag:"abc"},{part:2,start:2,end:3,etag:"def"}]
 	SeaweedFSExpiresS3               = "X-Seaweedfs-Expires-S3"
+	SeaweedFSVectorSearchMode        = "x-seaweedfs-vector-search-mode"
 	AmzMpPartsCount                  = "x-amz-mp-parts-count"
+	AmzMultipartUploadStatus         = "x-amz-multipart-upload-status"
+
+	// GET/HEAD of a symlink made through a mount: its target, URL-escaped,
+	// as lowercase user metadata, and a Content-Type of inode/symlink.
+	AmzMetaSymlinkTarget = "x-amz-meta-seaweedfs-symlink-target"
+	SymlinkContentType   = "inode/symlink"
 
 	// S3 ACL headers
 	AmzCannedAcl      = "X-Amz-Acl"
@@ -83,6 +90,8 @@ const (
 	AmzObjectLockRetainUntilDate = "X-Amz-Object-Lock-Retain-Until-Date"
 	AmzObjectLockLegalHold       = "X-Amz-Object-Lock-Legal-Hold"
 	AmzBypassGovernanceRetention = "X-Amz-Bypass-Governance-Retention"
+
+	AmzSkipDestinationValidation = "X-Amz-Skip-Destination-Validation"
 
 	// S3 checksum headers
 	AmzChecksumAlgorithm    = "X-Amz-Checksum-Algorithm"
@@ -376,6 +385,7 @@ type identityHolder struct {
 	identityClaim    atomic.Pointer[string]
 	accessKeyId      atomic.Pointer[string]
 	storedCredential atomic.Pointer[storedCredential]
+	credentialExpiry atomic.Int64
 }
 
 // storedCredential is the stored-identity credential a request authenticated
@@ -599,6 +609,30 @@ func AccessKeyIdFromContext(ctx context.Context) string {
 		}
 	}
 	return ""
+}
+
+// RecordCredentialExpiration stores when the credential a verifier just
+// matched expires (Unix seconds), so a credential vendor never mints a session
+// that outlives it. A no-op without a holder or without an expiry.
+func RecordCredentialExpiration(ctx context.Context, expiresAtUnix int64) {
+	if ctx == nil || expiresAtUnix <= 0 {
+		return
+	}
+	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
+		h.credentialExpiry.Store(expiresAtUnix)
+	}
+}
+
+// CredentialExpirationFromContext returns the Unix second the request's
+// credential expires, or 0 when it has no known expiry.
+func CredentialExpirationFromContext(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	if h, ok := ctx.Value(contextKeyIdentityHolder).(*identityHolder); ok && h != nil {
+		return h.credentialExpiry.Load()
+	}
+	return 0
 }
 
 // SetStoredAccessKeyIdInContext records the stored-identity credential the

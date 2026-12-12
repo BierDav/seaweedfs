@@ -61,14 +61,20 @@ func (pw *PageWriter) HasPendingUploads() bool {
 	return pw.randomWriter.HasPendingUploads()
 }
 
-func (pw *PageWriter) ReadDirtyDataAt(data []byte, offset int64, tsNs int64) (maxStop int64) {
+func (pw *PageWriter) ReadDirtyDataAt(data []byte, offset int64, tsNs int64) (maxStop int64, err error) {
 	glog.V(4).Infof("ReadDirtyDataAt %v [%d, %d)", pw.fh.inode, offset, offset+int64(len(data)))
 
 	chunkIndex := offset / pw.chunkSize
 	for i := chunkIndex; len(data) > 0; i++ {
 		readSize := min(int64(len(data)), (i+1)*pw.chunkSize-offset)
 
-		maxStop = pw.randomWriter.ReadDirtyDataAt(data[:readSize], offset, tsNs)
+		// keep the furthest stop across chunks; a clean chunk later in the
+		// range returns 0 and must not hide dirty data read from earlier ones
+		chunkStop, err := pw.randomWriter.ReadDirtyDataAt(data[:readSize], offset, tsNs)
+		if err != nil {
+			return maxStop, err
+		}
+		maxStop = max(maxStop, chunkStop)
 
 		offset += readSize
 		data = data[readSize:]

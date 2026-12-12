@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -68,8 +69,11 @@ type commandVolumeFsck struct {
 	verifyNeedle              *bool
 	filerSigningKey           string
 	unresolvedManifestEntries atomic.Int64
+	pastSpanChunks            sync.Map // pastSpanChunk -> struct{}
 	purgedDirsLock            sync.Mutex
 	purgedDirs                map[util.FullPath]struct{}
+	// filer chunks -cutoffTimeAgo left out of the missing-chunk check
+	chunksNewerThanCutoff atomic.Int64
 }
 
 func (c *commandVolumeFsck) Name() string {
@@ -98,6 +102,9 @@ func (c *commandVolumeFsck) Help() string {
 		Chunks are uploaded to volume servers before metadata is committed to filer.
 		A newly uploaded chunk may appear as orphan if metadata commit is still pending.
 		The default 5h cutoff provides sufficient buffer for metadata commits.
+	With -findMissingChunksInFiler the chunks written within the cutoff are left
+	out too, and how many is reported. What a crash loses is what was written
+	last, so after one, check with a short -cutoffTimeAgo.
 
 	Step 2 reads the filer from one consistent snapshot when its store supports
 	that (the SQL stores and etcd do), so a file renamed while the filer is being
@@ -149,6 +156,8 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	// unresolved-manifest counter so a previous failed run can't permanently
 	// suppress -reallyDeleteFromVolume in this session.
 	c.unresolvedManifestEntries.Store(0)
+	c.chunksNewerThanCutoff.Store(0)
+	c.pastSpanChunks.Clear()
 	c.purgedDirs = make(map[util.FullPath]struct{})
 
 	if err = commandEnv.confirmIsLocked(args); err != nil {
@@ -297,6 +306,7 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 		if err != nil {
 			return err
 		}
+		c.reportChunksNewerThanCutoff(*cutoffTimeAgo)
 		c.purgeEmptyDirectories()
 	} else {
 		// collect all filer file ids
@@ -321,6 +331,15 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	}
 
 	return nil
+}
+
+// reportChunksNewerThanCutoff says how many filer chunks the missing-chunk
+// check left out for being written within the cutoff. Finding nothing missing
+// says nothing about those, and they are the ones a crash takes.
+func (c *commandVolumeFsck) reportChunksNewerThanCutoff(cutoffTimeAgo time.Duration) {
+	if skipped := c.chunksNewerThanCutoff.Load(); skipped > 0 {
+		fmt.Fprintf(c.writer, "%d chunks written in the last %v were not checked; a shorter -cutoffTimeAgo checks them too\n", skipped, cutoffTimeAgo)
+	}
 }
 
 func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo map[string]map[uint32]VInfo, purgeAbsent bool, queuePurge func(purgeItem), collectModifyFromAtNs int64, cutoffFromAtNs int64) (err error) {
@@ -354,12 +373,28 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 		}
 	}
 
+	// checked reports whether the missing-chunk check looks at a chunk on this
+	// volume: a volume of this run, or one the master does not list unless
+	// -volumeId leaves it out.
+	checked := func(vid uint32) bool {
+		if _, ok := writers[vid]; ok {
+			return true
+		}
+		if len(c.volumeIds) > 0 {
+			if _, ok := c.volumeIds[vid]; !ok {
+				return false
+			}
+		}
+		return !c.knownVolumeIds[vid]
+	}
+
 	return doTraverseAndSaving(c.env, c.writer, "/", false, false,
 		func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) (err error) {
 			if *c.verbose && entry.Entry.IsDirectory {
 				fmt.Fprintf(c.writer, "checking directory %s\n", util.NewFullPath(entry.Dir, entry.Entry.Name))
 			}
-			dataChunks, manifestChunks, resolveErr := filer.ResolveChunkManifest(ctx, filer.LookupFn(c.env), entry.Entry.GetChunks(), 0, math.MaxInt64, nil)
+			lookupFn := filer.LookupFn(c.env)
+			dataChunks, manifestChunks, resolveErr := filer.ResolveChunkManifest(ctx, lookupFn, entry.Entry.GetChunks(), 0, math.MaxInt64, nil, false)
 			if resolveErr != nil {
 				// Cancellation/deadline isn't manifest corruption; surface it
 				// so the BFS bails out cleanly without polluting the
@@ -382,24 +417,57 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 				dataChunks = entry.Entry.GetChunks()
 				manifestChunks = nil
 			}
+			// Chunks past a shortened manifest's span are referenced but never
+			// read, so they neither trigger nor claim the purge. If the cut view
+			// cannot be resolved, every resolved chunk counts as past the span.
+			var pastSpan map[string]bool
+			if queuePurge != nil && len(manifestChunks) > 0 {
+				visibleData, visibleManifests, visibleErr := filer.ResolveChunkManifest(ctx, lookupFn, entry.Entry.GetChunks(), 0, math.MaxInt64, nil, true)
+				if errors.Is(visibleErr, context.Canceled) || errors.Is(visibleErr, context.DeadlineExceeded) {
+					return visibleErr
+				}
+				visible := make(map[string]bool)
+				if visibleErr != nil {
+					fmt.Fprintf(c.writer, "WARNING: ResolveChunkManifest failed for %s: %v — not purging for its manifest chunks\n",
+						util.NewFullPath(entry.Dir, entry.Entry.Name), visibleErr)
+				} else {
+					for _, chunk := range slices.Concat(visibleData, visibleManifests) {
+						visible[chunk.GetFileIdString()] = true
+					}
+				}
+				pastSpan = make(map[string]bool)
+				for _, chunk := range slices.Concat(dataChunks, manifestChunks) {
+					if fid := chunk.GetFileIdString(); !visible[fid] {
+						pastSpan[fid] = true
+					}
+				}
+			}
 			dataChunks = append(dataChunks, manifestChunks...)
 			// One Filer entry can have many missing chunks; delete the path only once.
 			purgePathQueued := false
 			for _, chunk := range dataChunks {
-				if cutoffFromAtNs != 0 && chunk.ModifiedTsNs > cutoffFromAtNs {
+				if collectModifyFromAtNs != 0 && chunk.ModifiedTsNs < collectModifyFromAtNs {
 					continue
 				}
-				if collectModifyFromAtNs != 0 && chunk.ModifiedTsNs < collectModifyFromAtNs {
+				if cutoffFromAtNs != 0 && chunk.ModifiedTsNs > cutoffFromAtNs {
+					if checked(chunk.Fid.VolumeId) {
+						c.chunksNewerThanCutoff.Add(1)
+					}
 					continue
 				}
 				selectedVolume := len(c.volumeIds) == 0
 				if len(c.volumeIds) > 0 {
 					_, selectedVolume = c.volumeIds[chunk.Fid.VolumeId]
 				}
+				chunkPastSpan := pastSpan[chunk.GetFileIdString()]
+				if chunkPastSpan {
+					c.pastSpanChunks.Store(pastSpanChunk{path: util.NewFullPath(entry.Dir, entry.Entry.Name), volumeId: chunk.Fid.VolumeId, needleId: types.NeedleId(chunk.Fid.FileKey)}, struct{}{})
+				}
 				purgePath := purgeAbsent &&
 					selectedVolume &&
 					!c.knownVolumeIds[chunk.Fid.VolumeId] &&
-					!purgePathQueued && c.collectionMatcher == nil
+					!purgePathQueued && c.collectionMatcher == nil &&
+					!chunkPastSpan
 				if purgePath {
 					purgePathQueued = true
 				}
@@ -755,17 +823,21 @@ func (c *commandVolumeFsck) oneVolumeFileIdsCheckOneVolume(dataNodeId string, vo
 	if err = db.LoadFromIdx(getVolumeFileIdFile(c.tempFolder, dataNodeId, volumeId)); err != nil {
 		return
 	}
-	seenPaths := make(map[util.FullPath]struct{})
+	// path -> whether its purge is queued
+	seenPaths := make(map[util.FullPath]bool)
 	if err = c.readFilerFileIdFile(volumeId, func(needleId types.NeedleId, itemPath util.FullPath, hardLinkId []byte) {
-		if _, found := db.Get(needleId); !found {
-			if _, seen := seenPaths[itemPath]; seen {
-				return
-			}
-			seenPaths[itemPath] = struct{}{}
+		if _, found := db.Get(needleId); found {
+			return
+		}
+		queued, seen := seenPaths[itemPath]
+		if !seen {
 			fmt.Fprintf(c.writer, "%s\n", itemPath)
-			if queuePurge != nil {
-				queuePurge(purgeItem{path: itemPath, hardLinkId: hardLinkId})
-			}
+		}
+		_, pastSpan := c.pastSpanChunks.Load(pastSpanChunk{path: itemPath, volumeId: volumeId, needleId: needleId})
+		purge := !queued && queuePurge != nil && !pastSpan
+		seenPaths[itemPath] = queued || purge
+		if purge {
+			queuePurge(purgeItem{path: itemPath, hardLinkId: hardLinkId})
 		}
 	}); err != nil {
 		return
@@ -776,6 +848,12 @@ func (c *commandVolumeFsck) oneVolumeFileIdsCheckOneVolume(dataNodeId string, vo
 type purgeItem struct {
 	path       util.FullPath
 	hardLinkId []byte
+}
+
+type pastSpanChunk struct {
+	path     util.FullPath
+	volumeId uint32
+	needleId types.NeedleId
 }
 
 const (

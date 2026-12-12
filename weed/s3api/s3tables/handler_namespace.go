@@ -167,6 +167,7 @@ func (h *S3TablesHandler) handleCreateNamespace(w http.ResponseWriter, r *http.R
 		TableBucketName:  bucketName,
 		Namespace:        namespaceName,
 		TableBucketTags:  bucketTags,
+		ResourceTags:     bucketTags,
 		IdentityActions:  identityActions,
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
@@ -360,19 +361,13 @@ func (h *S3TablesHandler) handleGetNamespace(w http.ResponseWriter, r *http.Requ
 			return err
 		}
 
-		// Fetch bucket policy if it exists
-		policyData, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyPolicy)
-		if err == nil {
-			bucketPolicy = string(policyData)
-		} else if !errors.Is(err, ErrAttributeNotFound) {
+		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
+		if err != nil {
 			return fmt.Errorf("failed to fetch bucket policy: %v", err)
 		}
-		bucketTags, err = h.readTags(r.Context(), client, bucketPath)
-		if err != nil {
-			return err
-		}
-
-		return nil
+		bucketPolicy = policyFromEntry(bucket)
+		bucketTags, err = tagsFromEntry(bucket)
+		return err
 	})
 
 	if err != nil {
@@ -394,6 +389,7 @@ func (h *S3TablesHandler) handleGetNamespace(w http.ResponseWriter, r *http.Requ
 		TableBucketName:  bucketName,
 		Namespace:        namespaceName,
 		TableBucketTags:  bucketTags,
+		ResourceTags:     bucketTags,
 		IdentityActions:  identityActions,
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
@@ -488,6 +484,7 @@ func (h *S3TablesHandler) handleUpdateNamespace(w http.ResponseWriter, r *http.R
 		TableBucketName:  bucketName,
 		Namespace:        namespaceName,
 		TableBucketTags:  bucketTags,
+		ResourceTags:     bucketTags,
 		IdentityActions:  identityActions,
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
@@ -618,7 +615,11 @@ func (h *S3TablesHandler) handleListNamespaces(w http.ResponseWriter, r *http.Re
 	var bucketPolicy string
 	var bucketTags map[string]string
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		data, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyMetadata)
+		entry, err := h.lookupEntry(r.Context(), client, bucketPath)
+		if err != nil {
+			return err
+		}
+		data, err := extendedAttr(entry, ExtendedKeyMetadata)
 		if err != nil {
 			return err
 		}
@@ -627,18 +628,9 @@ func (h *S3TablesHandler) handleListNamespaces(w http.ResponseWriter, r *http.Re
 		}
 
 		// Fetch bucket policy if it exists
-		policyData, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyPolicy)
-		if err == nil {
-			bucketPolicy = string(policyData)
-		} else if !errors.Is(err, ErrAttributeNotFound) {
-			return fmt.Errorf("failed to fetch bucket policy: %v", err)
-		}
-		bucketTags, err = h.readTags(r.Context(), client, bucketPath)
-		if err != nil {
-			return err
-		}
-
-		return nil
+		bucketPolicy = policyFromEntry(entry)
+		bucketTags, err = tagsFromEntry(entry)
+		return err
 	})
 
 	if err != nil {
@@ -659,6 +651,7 @@ func (h *S3TablesHandler) handleListNamespaces(w http.ResponseWriter, r *http.Re
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		TableBucketTags:  bucketTags,
+		ResourceTags:     bucketTags,
 		IdentityActions:  identityActions,
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
@@ -859,6 +852,7 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 		TableBucketName:  bucketName,
 		Namespace:        namespaceName,
 		TableBucketTags:  bucketTags,
+		ResourceTags:     bucketTags,
 		IdentityActions:  identityActions,
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
@@ -953,7 +947,7 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 				// namespace: the namespace directory stays, minus its catalog
 				// record. One such directory settles it, so the rest are not walked.
 				if entry.Entry.IsDirectory && !keepDir {
-					holdsFiles, err := h.dirHoldsFiles(r.Context(), client, path.Join(namespacePath, entry.Entry.Name))
+					holdsFiles, err := DirHoldsFiles(r.Context(), client, path.Join(namespacePath, entry.Entry.Name), time.Time{})
 					if err != nil {
 						return err
 					}

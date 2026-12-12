@@ -1,11 +1,13 @@
 //! The cluster's `security.toml`, found and read the way weed processes do:
-//! the file in `-config_dir`, `.`, `~/.seaweedfs`, `/usr/local/etc/seaweedfs`
+//! the file in `.`, `~/.seaweedfs`, `/usr/local/etc/seaweedfs`
 //! or `/etc/seaweedfs`, with `WEED_*` environment variables over it.
 
 use std::path::{Path, PathBuf};
 
 use crate::sse::SseConfig;
 use anyhow::{Context, Result, bail};
+use seaweed_common::fips::FipsMode;
+use seaweed_common::jwt_keys;
 use sw_client::HttpsTls;
 
 const FILE_NAME: &str = "security.toml";
@@ -77,23 +79,8 @@ impl std::fmt::Debug for Security {
     }
 }
 
-// weed's util.ResolvePath for "~" and "~/..."
-fn resolve_path(path: &Path, home: Option<&Path>) -> PathBuf {
-    match (path.strip_prefix("~"), home) {
-        (Ok(rest), Some(home)) => home.join(rest),
-        _ => path.to_path_buf(),
-    }
-}
-
-fn candidates(
-    config_dir: Option<&Path>,
-    current_dir: Option<&Path>,
-    home: Option<&Path>,
-) -> Vec<PathBuf> {
+fn candidates(current_dir: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    if let Some(dir) = config_dir {
-        found.push(resolve_path(dir, home).join(FILE_NAME));
-    }
     if let Some(dir) = current_dir {
         found.push(dir.join(FILE_NAME));
     }
@@ -130,21 +117,17 @@ fn entry<'a>(table: &'a toml::Table, key: &str) -> Option<&'a toml::Value> {
 }
 
 impl Security {
-    /// Reads `path`, or the first `security.toml` where weed looks: the
-    /// `-config_dir`, then `.`, `~/.seaweedfs`, `/usr/local/etc/seaweedfs`
-    /// and `/etc/seaweedfs`. Without one, only the environment applies.
-    pub fn load(path: Option<&Path>, config_dir: Option<&Path>) -> Result<Self> {
+    /// Reads `path`, or the first `security.toml` where weed looks: `.`,
+    /// `~/.seaweedfs`, `/usr/local/etc/seaweedfs` and `/etc/seaweedfs`.
+    /// Without one, only the environment applies.
+    pub fn load(path: Option<&Path>) -> Result<Self> {
         let path = match path {
             Some(path) => Some(path.to_path_buf()),
             None => {
                 let home = std::env::var_os("HOME").map(PathBuf::from);
-                candidates(
-                    config_dir,
-                    std::env::current_dir().ok().as_deref(),
-                    home.as_deref(),
-                )
-                .into_iter()
-                .find(|p| p.is_file())
+                candidates(std::env::current_dir().ok().as_deref(), home.as_deref())
+                    .into_iter()
+                    .find(|p| p.is_file())
             }
         };
         Self::from_file(path, Box::new(|name| std::env::var(name).ok()))
@@ -168,6 +151,32 @@ impl Security {
         self.path.as_deref()
     }
 
+    /// Checks the JWT HMAC signing keys from this security.toml and their
+    /// WEED_ variables for a length of at least 14 characters, as FIPS 140
+    /// requires. Under `fips.mode = strict`, if any of them is shorter, it
+    /// returns an error naming each such setting and its length. In any other
+    /// mode each such key except a `previous_key` gets a warning that strict
+    /// mode would refuse it.
+    pub fn check_jwt_keys(&self, mode: FipsMode) -> Result<()> {
+        let file = self
+            .path()
+            .map_or_else(|| FILE_NAME.to_string(), |p| p.display().to_string());
+        let keys: Vec<(&str, Vec<u8>)> = jwt_keys::JWT_KEY_SETTINGS
+            .iter()
+            .map(|&setting| (setting, self.get(setting).unwrap_or_default().into_bytes()))
+            .collect();
+        for (setting, key) in &keys {
+            if let Some(warning) = jwt_keys::short_key_warning(mode, &file, setting, key) {
+                tracing::warn!("{warning}");
+            }
+        }
+        let keys: Vec<(&str, &[u8])> = keys.iter().map(|(s, k)| (*s, k.as_slice())).collect();
+        if let Some(short) = jwt_keys::short_keys(mode, &keys) {
+            bail!("{}", jwt_keys::startup_refusal(&file, &short));
+        }
+        Ok(())
+    }
+
     fn raw(&self, key: &str) -> Option<String> {
         let env_name = format!("WEED_{}", key.to_uppercase().replace('.', "_"));
         // viper treats an empty variable as unset
@@ -184,6 +193,21 @@ impl Security {
             toml::Value::Boolean(b) => Some(b.to_string()),
             toml::Value::Integer(i) => Some(i.to_string()),
             _ => None,
+        }
+    }
+
+    /// A dotted key such as `fips.mode` as the file alone sets it, without
+    /// the environment: a string as written, any other value as its TOML
+    /// text, so a caller can refuse it; empty counts as unset.
+    pub fn file_setting(&self, key: &str) -> Option<String> {
+        let mut parts = key.split('.');
+        let mut value = entry(&self.table, parts.next()?)?;
+        for part in parts {
+            value = entry(value.as_table()?, part)?;
+        }
+        match value {
+            toml::Value::String(s) => Some(s.clone()).filter(|s| !s.is_empty()),
+            other => Some(other.to_string()),
         }
     }
 
@@ -333,10 +357,69 @@ impl Security {
     }
 }
 
+/// Checks a signing key given on the command line as `flag`, as
+/// [`Security::check_jwt_keys`] checks the file's: under `fips.mode = strict`
+/// a key shorter than 14 characters is an error naming the flag and the
+/// key's length; in any other mode it gets a warning that strict mode would
+/// refuse it.
+pub fn check_signing_key_flag(mode: FipsMode, flag: &str, key: Option<&str>) -> Result<()> {
+    let key = key.unwrap_or_default().as_bytes();
+    if let Some(warning) = jwt_keys::short_key_warning(mode, "command line", flag, key) {
+        tracing::warn!("{warning}");
+    }
+    if let Some(short) = jwt_keys::short_keys(mode, &[(flag, key)]) {
+        bail!("this process runs with fips.mode strict, and stops because {short}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn strict_mode_refuses_a_short_jwt_key_from_the_file_or_the_environment() {
+        let file = "[jwt.signing.read]\nkey = \"0123456789\"\n[jwt.filer_signing]\nkey = \"long-enough-filer-key\"\n";
+        let err = security(file, &[])
+            .check_jwt_keys(FipsMode::Strict)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("jwt.signing.read.key (10 characters) is shorter than the 14 characters"),
+            "{err}"
+        );
+        assert!(security(file, &[]).check_jwt_keys(FipsMode::On).is_ok());
+
+        let env = [("WEED_JWT_FILER_SIGNING_KEY", "short")];
+        let err = security("", &env)
+            .check_jwt_keys(FipsMode::Strict)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("jwt.filer_signing.key (5 characters)"),
+            "{err}"
+        );
+
+        let long = "[jwt.signing]\nkey = \"a-key-long-enough\"\n";
+        assert!(security(long, &[]).check_jwt_keys(FipsMode::Strict).is_ok());
+        assert!(security("", &[]).check_jwt_keys(FipsMode::Strict).is_ok());
+    }
+
+    #[test]
+    fn strict_mode_refuses_a_short_signing_key_flag() {
+        let err = check_signing_key_flag(FipsMode::Strict, "--filer-signing-key", Some("short"))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--filer-signing-key (5 characters)"),
+            "{err}"
+        );
+        assert!(
+            check_signing_key_flag(FipsMode::Off, "--filer-signing-key", Some("short")).is_ok()
+        );
+        assert!(check_signing_key_flag(FipsMode::Strict, "--filer-signing-key", None).is_ok());
+    }
 
     fn security(toml: &str, env: &[(&str, &str)]) -> Security {
         let env: HashMap<String, String> = env
@@ -367,6 +450,18 @@ mod tests {
         }
         let [ca, cert, key, client]: [String; 4] = paths.try_into().unwrap();
         (dir, ca, cert, key, client)
+    }
+
+    #[test]
+    fn fips_mode_is_read_from_the_file_alone_and_kept_when_not_a_string() {
+        let env = [("WEED_FIPS_MODE", "on")];
+        let s = security("[FIPS]\nMode = \"strict\"\n", &env);
+        assert_eq!(s.file_setting("fips.mode").as_deref(), Some("strict"));
+        let s = security("[fips]\nmode = [\"strict\"]\n", &[]);
+        assert_eq!(s.file_setting("fips.mode").as_deref(), Some("[\"strict\"]"));
+        let s = security("[fips]\nmode = \"\"\n", &[]);
+        assert_eq!(s.file_setting("fips.mode"), None);
+        assert_eq!(security("", &[]).file_setting("fips.mode"), None);
     }
 
     #[test]
@@ -559,15 +654,10 @@ mod tests {
 
     #[test]
     fn the_file_is_searched_where_weed_looks() {
-        let found = candidates(
-            Some(Path::new("/etc/weed")),
-            Some(Path::new("/cwd")),
-            Some(Path::new("/home/u")),
-        );
+        let found = candidates(Some(Path::new("/cwd")), Some(Path::new("/home/u")));
         assert_eq!(
             found,
             [
-                "/etc/weed/security.toml",
                 "/cwd/security.toml",
                 "/home/u/.seaweedfs/security.toml",
                 "/usr/local/etc/seaweedfs/security.toml",
@@ -575,32 +665,14 @@ mod tests {
             ]
             .map(PathBuf::from)
         );
-        let home = Some(Path::new("/home/u"));
-        for (dir, want) in [
-            ("~", "/home/u/security.toml"),
-            ("~/cluster", "/home/u/cluster/security.toml"),
-            ("~other/cluster", "~other/cluster/security.toml"),
-            ("/srv/~/cluster", "/srv/~/cluster/security.toml"),
-        ] {
-            assert_eq!(
-                candidates(Some(Path::new(dir)), None, home)[0],
-                PathBuf::from(want),
-                "{dir}"
-            );
-        }
     }
 
     #[test]
-    fn load_takes_the_config_dir_before_the_usual_places() {
+    fn an_explicit_file_wins() {
         let dir = tempfile::tempdir().unwrap();
-        let in_config_dir = dir.path().join(FILE_NAME);
-        std::fs::write(&in_config_dir, "").unwrap();
-        let loaded = Security::load(None, Some(dir.path())).unwrap();
-        assert_eq!(loaded.path(), Some(in_config_dir.as_path()));
-        // An explicit file still wins.
         let explicit = dir.path().join("other.toml");
         std::fs::write(&explicit, "").unwrap();
-        let loaded = Security::load(Some(&explicit), Some(dir.path())).unwrap();
+        let loaded = Security::load(Some(&explicit)).unwrap();
         assert_eq!(loaded.path(), Some(explicit.as_path()));
     }
 }

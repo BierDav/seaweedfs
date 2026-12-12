@@ -130,6 +130,8 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			s3err.WriteErrorResponse(w, r, s3err.ErrEntityTooLarge)
 		} else if strings.Contains(err.Error(), s3err.ErrMsgContentSha256Mismatch) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrContentSHA256Mismatch)
+		} else if errors.Is(err, errDecodedLengthExceeded) {
+			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 		} else {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		}
@@ -182,6 +184,9 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			return code
 		}
 		if code, _ := s3a.checkPolicyWithEntry(r, bucket, memberKey, string(s3_constants.ACTION_WRITE), "", nil); code != s3err.ErrNone {
+			return code
+		}
+		if code := s3a.recheckTagConditionedPolicyWithLookup(r, bucket, memberKey, "", string(s3_constants.ACTION_WRITE), "extractZipObject"); code != s3err.ErrNone {
 			return code
 		}
 		// Lock headers validated for the request still need the dedicated
@@ -244,6 +249,11 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			result.Errors = append(result.Errors, memberKey+": "+s3err.GetAPIError(authCode).Code)
 			return
 		}
+		storageClass, scCode := s3a.objectStorageClass(r.Header, bucket)
+		if scCode != s3err.ErrNone {
+			result.Errors = append(result.Errors, memberKey+": "+s3err.GetAPIError(scCode).Code)
+			return
+		}
 		dirPath := s3a.toFilerPath(bucket, memberKey)
 		dirName, entryName := path.Dir(dirPath), path.Base(dirPath)
 		// mkdir replaces an existing marker outright, so a lock recorded on the
@@ -257,8 +267,12 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			// must read there too — a routed read can miss a marker the owner
 			// has not received yet.
 			existing, existErr := s3a.getEntry(dirName, entryName)
-			if existErr != nil {
+			if errors.Is(existErr, filer_pb.ErrNotFound) {
 				return s3err.ErrNone
+			}
+			if existErr != nil {
+				glog.Errorf("extractZipObject: cannot read existing marker %s/%s: %v", bucket, memberKey, existErr)
+				return s3err.ErrInternalError
 			}
 			if lockErr := s3a.enforceObjectLockOnEntry(existing, bucket, memberKey, "", s3a.evaluateGovernanceBypassRequest(r, bucket, memberKey)); lockErr != nil {
 				return s3err.ErrAccessDenied
@@ -267,6 +281,12 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		}, func() s3err.ErrorCode {
 			mkErr := s3a.mkdir(dirName, entryName, func(entry *filer_pb.Entry) {
 				entry.Attributes.Mime = s3_constants.FolderMimeType
+				if storageClass != "" {
+					if entry.Extended == nil {
+						entry.Extended = make(map[string][]byte)
+					}
+					entry.Extended[s3_constants.AmzStorageClass] = []byte(storageClass)
+				}
 				s3a.setObjectOwnerFromRequest(r, bucket, entry)
 				applyPutObjectACL(r, entry)
 				if lockErr := s3a.extractObjectLockMetadataFromRequest(r, entry); lockErr != nil {

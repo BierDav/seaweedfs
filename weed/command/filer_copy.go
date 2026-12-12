@@ -12,8 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -26,10 +28,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
 )
 
-var (
-	copyOptions CopyOptions
-	waitGroup   sync.WaitGroup
-)
+var copyOptions CopyOptions
 
 type CopyOptions struct {
 	include            *string
@@ -103,9 +102,13 @@ func runCopy(cmd *Command, args []string) bool {
 
 	copyOptions.grpcDialOption = security.LoadClientTLS(util.GetViper(), "grpc.client")
 
-	masters, collection, replication, dirBuckets, maxMB, cipher, err := readFilerConfiguration(copyOptions.grpcDialOption, filerAddress)
+	masters, collection, replication, dirBuckets, maxMB, cipher, digest, err := readFilerConfiguration(copyOptions.grpcDialOption, filerAddress)
 	if err != nil {
 		fmt.Printf("read from filer %s: %v\n", filerAddress, err)
+		return false
+	}
+	if err := util.AdoptFilerDigest(string(filerAddress), digest); err != nil {
+		fmt.Printf("%v\n", err)
 		return false
 	}
 	if strings.HasPrefix(urlPath, dirBuckets+"/") {
@@ -151,38 +154,40 @@ func runCopy(cmd *Command, args []string) bool {
 	*copyOptions.concurrentFiles = concurrentFiles
 
 	fileCopyTaskChan := make(chan FileCopyTask, concurrentFiles)
-
-	go func() {
-		defer close(fileCopyTaskChan)
-		for _, fileOrDir := range fileOrDirs {
-			if err := genFileCopyTask(fileOrDir, urlPath, fileCopyTaskChan); err != nil {
-				fmt.Fprintf(os.Stderr, "genFileCopyTask : %v\n", err)
-				break
-			}
-		}
-	}()
-	for i := 0; i < concurrentFiles; i++ {
-		waitGroup.Add(1)
-		go func() {
-			defer waitGroup.Done()
+	var failed atomic.Bool
+	reportError := func(err error) {
+		fmt.Fprintf(os.Stderr, "filer.copy: %v\n", err)
+		failed.Store(true)
+	}
+	var workers sync.WaitGroup
+	for range concurrentFiles {
+		workers.Go(func() {
 			worker := FileCopyWorker{
 				options:      &copyOptions,
 				filerAddress: filerAddress,
 				signature:    util.RandomInt32(),
 			}
-			if err := worker.copyFiles(fileCopyTaskChan); err != nil {
-				fmt.Fprintf(os.Stderr, "copy file error: %v\n", err)
-				return
+			for task := range fileCopyTaskChan {
+				if err := worker.doEachCopy(task); err != nil {
+					reportError(fmt.Errorf("copy %s: %w", task.sourceLocation, err))
+				}
 			}
-		}()
+		})
 	}
-	waitGroup.Wait()
+	for _, fileOrDir := range fileOrDirs {
+		genFileCopyTask(fileOrDir, urlPath, fileCopyTaskChan, reportError)
+	}
+	close(fileCopyTaskChan)
+	workers.Wait()
+	if failed.Load() {
+		SetCommandExitStatus(1)
+	}
 
 	return true
 }
 
-func readFilerConfiguration(grpcDialOption grpc.DialOption, filerGrpcAddress pb.ServerAddress) (masters []string, collection, replication string, dirBuckets string, maxMB uint32, cipher bool, err error) {
-	err = pb.WithGrpcFilerClient(false, 0, filerGrpcAddress, grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+func readFilerConfiguration(grpcDialOption grpc.DialOption, filerGrpcAddress pb.ServerAddress) (masters []string, collection, replication string, dirBuckets string, maxMB uint32, cipher bool, digest string, err error) {
+	err = pb.WithGrpcFilerClient(false, 0, filerGrpcAddress, grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
 		if err != nil {
 			return fmt.Errorf("get filer %s configuration: %v", filerGrpcAddress, err)
@@ -190,17 +195,18 @@ func readFilerConfiguration(grpcDialOption grpc.DialOption, filerGrpcAddress pb.
 		masters, collection, replication, maxMB = resp.Masters, resp.Collection, resp.Replication, resp.MaxMb
 		dirBuckets = resp.DirBuckets
 		cipher = resp.Cipher
+		digest = resp.Digest
 		return nil
 	})
 	return
 }
 
-func genFileCopyTask(fileOrDir string, destPath string, fileCopyTaskChan chan FileCopyTask) error {
+func genFileCopyTask(fileOrDir string, destPath string, fileCopyTaskChan chan<- FileCopyTask, reportError func(error)) {
 
 	fi, err := os.Stat(fileOrDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: read file %s: %v\n", fileOrDir, err)
-		return nil
+		reportError(err)
+		return
 	}
 
 	mode := fi.Mode()
@@ -220,31 +226,21 @@ func genFileCopyTask(fileOrDir string, destPath string, fileCopyTaskChan chan Fi
 	}
 
 	if mode.IsDir() {
-		files, _ := os.ReadDir(fileOrDir)
+		files, err := os.ReadDir(fileOrDir)
+		if err != nil {
+			reportError(err)
+		}
 		for _, subFileOrDir := range files {
 			cleanedDestDirectory := destPath + fi.Name()
-			if err = genFileCopyTask(fileOrDir+"/"+subFileOrDir.Name(), cleanedDestDirectory+"/", fileCopyTaskChan); err != nil {
-				return err
-			}
+			genFileCopyTask(filepath.Join(fileOrDir, subFileOrDir.Name()), cleanedDestDirectory+"/", fileCopyTaskChan, reportError)
 		}
 	}
-
-	return nil
 }
 
 type FileCopyWorker struct {
 	options      *CopyOptions
 	filerAddress pb.ServerAddress
 	signature    int32
-}
-
-func (worker *FileCopyWorker) copyFiles(fileCopyTaskChan chan FileCopyTask) error {
-	for task := range fileCopyTaskChan {
-		if err := worker.doEachCopy(task); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 type FileCopyTask struct {
@@ -258,23 +254,18 @@ type FileCopyTask struct {
 
 func (worker *FileCopyWorker) doEachCopy(task FileCopyTask) error {
 
-	f, err := os.Open(task.sourceLocation)
-	if err != nil {
-		fmt.Printf("Failed to open file %s: %v\n", task.sourceLocation, err)
-		if _, ok := err.(*os.PathError); ok {
-			fmt.Printf("skipping %s\n", task.sourceLocation)
-			return nil
-		}
-		return err
-	}
-	defer f.Close()
-
 	// this is a regular file
 	if *worker.options.include != "" {
 		if ok, _ := filepath.Match(*worker.options.include, filepath.Base(task.sourceLocation)); !ok {
 			return nil
 		}
 	}
+
+	f, err := os.Open(task.sourceLocation)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
 
 	if shouldCopy, err := worker.checkExistingFileFirst(task, f); err != nil {
 		return fmt.Errorf("check existing file: %w", err)
@@ -313,7 +304,7 @@ func (worker *FileCopyWorker) checkExistingFileFirst(task FileCopyTask, f *os.Fi
 		return
 	}
 
-	err = pb.WithGrpcFilerClient(false, worker.signature, worker.filerAddress, worker.options.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+	err = pb.WithGrpcFilerClient(false, worker.signature, worker.filerAddress, worker.options.grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
 
 		request := &filer_pb.LookupDirectoryEntryRequest{
 			Directory: task.destinationUrlPath,
@@ -382,7 +373,7 @@ func (worker *FileCopyWorker) uploadFileAsOne(task FileCopyTask, f *os.File) err
 		chunks = append(chunks, uploadResult.ToPbFileChunk(finalFileId, 0, time.Now().UnixNano()))
 	}
 
-	if err := pb.WithGrpcFilerClient(false, worker.signature, worker.filerAddress, worker.options.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+	if err := pb.WithGrpcFilerClient(false, worker.signature, worker.filerAddress, worker.options.grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
 		request := &filer_pb.CreateEntryRequest{
 			Directory: task.destinationUrlPath,
 			Entry: &filer_pb.Entry{
@@ -406,7 +397,7 @@ func (worker *FileCopyWorker) uploadFileAsOne(task FileCopyTask, f *os.File) err
 		}
 		return nil
 	}); err != nil {
-		return fmt.Errorf("upload data %v to http://%s%s%s: %v\n", fileName, worker.filerAddress.ToHttpAddress(), task.destinationUrlPath, fileName, err)
+		return fmt.Errorf("upload data %v to http://%s%s%s: %w", fileName, worker.filerAddress.ToHttpAddress(), task.destinationUrlPath, fileName, err)
 	}
 
 	return nil
@@ -419,24 +410,19 @@ func (worker *FileCopyWorker) uploadFileInChunks(task FileCopyTask, f *os.File, 
 
 	chunksChan := make(chan *filer_pb.FileChunk, chunkCount)
 
-	concurrentChunks := make(chan struct{}, *worker.options.concurrentChunks)
-	var wg sync.WaitGroup
-	var uploadError error
+	uploads, ctx := errgroup.WithContext(context.Background())
+	uploads.SetLimit(max(1, *worker.options.concurrentChunks))
 
 	fmt.Printf("uploading %s in %d chunks ...\n", fileName, chunkCount)
-	for i := int64(0); i < int64(chunkCount) && uploadError == nil; i++ {
-		wg.Add(1)
-		concurrentChunks <- struct{}{}
-		go func(i int64) {
-			defer func() {
-				wg.Done()
-				<-concurrentChunks
-			}()
+	for i := int64(0); i < int64(chunkCount) && ctx.Err() == nil; i++ {
+		uploads.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 
 			uploader, err := operation.NewUploader()
 			if err != nil {
-				uploadError = fmt.Errorf("upload data %v: %w\n", fileName, err)
-				return
+				return fmt.Errorf("upload data %v: %w", fileName, err)
 			}
 
 			fileId, uploadResult, err, _ := uploader.UploadWithRetry(
@@ -461,19 +447,18 @@ func (worker *FileCopyWorker) uploadFileInChunks(task FileCopyTask, f *os.File, 
 			)
 
 			if err != nil {
-				uploadError = fmt.Errorf("upload data %v: %w\n", fileName, err)
-				return
+				return fmt.Errorf("upload data %v: %w", fileName, err)
 			}
 			if uploadResult.Error != "" {
-				uploadError = fmt.Errorf("upload %v result: %v\n", fileName, uploadResult.Error)
-				return
+				return fmt.Errorf("upload %v result: %v", fileName, uploadResult.Error)
 			}
 			chunksChan <- uploadResult.ToPbFileChunk(fileId, i*chunkSize, time.Now().UnixNano())
 
 			fmt.Printf("uploaded %s-%d [%d,%d)\n", fileName, i+1, i*chunkSize, i*chunkSize+int64(uploadResult.Size))
-		}(i)
+			return nil
+		})
 	}
-	wg.Wait()
+	uploadError := uploads.Wait()
 	close(chunksChan)
 
 	var chunks []*filer_pb.FileChunk
@@ -519,7 +504,7 @@ func (worker *FileCopyWorker) uploadFileInChunks(task FileCopyTask, f *os.File, 
 		return fmt.Errorf("create manifest: %w", manifestErr)
 	}
 
-	if err := pb.WithGrpcFilerClient(false, worker.signature, worker.filerAddress, worker.options.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+	if err := pb.WithGrpcFilerClient(false, worker.signature, worker.filerAddress, worker.options.grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
 		request := &filer_pb.CreateEntryRequest{
 			Directory: task.destinationUrlPath,
 			Entry: &filer_pb.Entry{
@@ -543,7 +528,7 @@ func (worker *FileCopyWorker) uploadFileInChunks(task FileCopyTask, f *os.File, 
 		}
 		return nil
 	}); err != nil {
-		return fmt.Errorf("upload data %v to http://%s%s%s: %v\n", fileName, worker.filerAddress.ToHttpAddress(), task.destinationUrlPath, fileName, err)
+		return fmt.Errorf("upload data %v to http://%s%s%s: %w", fileName, worker.filerAddress.ToHttpAddress(), task.destinationUrlPath, fileName, err)
 	}
 
 	fmt.Printf("copied %s => http://%s%s%s\n", f.Name(), worker.filerAddress.ToHttpAddress(), task.destinationUrlPath, fileName)
@@ -609,12 +594,9 @@ func (worker *FileCopyWorker) saveDataAsChunk(reader io.Reader, name string, off
 var _ = filer_pb.FilerClient(&FileCopyWorker{})
 
 func (worker *FileCopyWorker) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) (err error) {
-
-	filerGrpcAddress := worker.filerAddress.ToGrpcAddress()
-	err = pb.WithGrpcClient(context.Background(), streamingMode, worker.signature, func(grpcConnection *grpc.ClientConn) error {
-		client := filer_pb.NewSeaweedFilerClient(grpcConnection)
+	err = pb.WithGrpcFilerClient(streamingMode, worker.signature, worker.filerAddress, worker.options.grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
 		return fn(client)
-	}, filerGrpcAddress, false, worker.options.grpcDialOption)
+	})
 
 	return
 }

@@ -111,20 +111,27 @@ func (store *TikvStore) FindEntry(ctx context.Context, path util.FullPath) (*fil
 		return nil, err
 	}
 	var value []byte = nil
-	err = txn.RunInTxn(ctx, func(txn *txnkv.KVTxn) error {
-		val, err := txn.Get(ctx, key)
+	err = txn.RunInTxn(ctx, func(*txnkv.KVTxn) error {
+		val, err := txn.get(ctx, key)
 		if err == nil {
 			value = val
 		}
 		return err
 	})
 
-	if isNotExists(err) || value == nil {
+	// A failed read must not look like a missing entry: value is nil after any
+	// error, and a lookup that answers "not found" while TiKV is unreachable
+	// makes clients treat an existing file as gone.
+	if isNotExists(err) {
 		return nil, filer_pb.ErrNotFound
 	}
 
 	if err != nil {
 		return nil, fmt.Errorf("get %s : %v", path, err)
+	}
+
+	if value == nil {
+		return nil, filer_pb.ErrNotFound
 	}
 
 	entry := &filer.Entry{
@@ -174,8 +181,10 @@ func (store *TikvStore) deleteExpiredEntry(ctx context.Context, path util.FullPa
 	})
 }
 
+// isLogicallyExpired applies the filer's own rule, since a listing removes what it finds expired.
 func isLogicallyExpired(entry *filer.Entry) bool {
-	return entry.TtlSec > 0 && entry.Crtime.Add(time.Duration(entry.TtlSec)*time.Second).Before(time.Now())
+	expiresAt, ok := entry.ExpiresAt()
+	return ok && expiresAt.Before(time.Now())
 }
 
 // ~ Entry APIs
@@ -278,13 +287,15 @@ func (store *TikvStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 			}
 			fileName := store.getNameFromKey(key)
 			if fileName == "" {
-				if err := iter.Next(); err != nil {
+				if nextErr := iter.Next(); nextErr != nil {
+					err = nextErr
 					break
 				}
 				continue
 			}
 			if fileName == startFileName && !includeStartFile {
-				if err := iter.Next(); err != nil {
+				if nextErr := iter.Next(); nextErr != nil {
+					err = nextErr
 					break
 				}
 				continue
@@ -313,7 +324,8 @@ func (store *TikvStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 				if deleteErr := store.deleteExpiredEntry(ctx, entry.FullPath); deleteErr != nil {
 					glog.V(0).InfofCtx(ctx, "failed to delete expired entry %s: %v", entry.FullPath, deleteErr)
 				}
-				if err := iter.Next(); err != nil {
+				if nextErr := iter.Next(); nextErr != nil {
+					err = nextErr
 					break
 				}
 				continue
@@ -385,6 +397,15 @@ func (store *TikvStore) IsolatesTransactions() bool {
 
 var _ filer.IsolatingTransactionStore = (*TikvStore)(nil)
 
+// RefusesConflictingCommits: the transactions are optimistic, and a commit
+// meets a write conflict (commitError) on a key another writer committed
+// after the transaction began.
+func (store *TikvStore) RefusesConflictingCommits() bool {
+	return true
+}
+
+var _ filer.ConflictRefusingStore = (*TikvStore)(nil)
+
 // commitError marks a write conflict as a transaction conflict: another writer
 // committed a key this optimistic transaction wrote after it began, so the
 // transaction can succeed when run again.
@@ -420,6 +441,24 @@ func (w *TxnWrapper) RunInTxn(ctx context.Context, f func(txn *txnkv.KVTxn) erro
 		return w.KVTxn.Commit(ctx)
 	}
 	return err
+}
+
+// get reads key in the transaction. In a caller's transaction it reads a batch
+// of one: the client keeps batch-get answers, misses included, with the
+// transaction's snapshot, so a later read of the key does not ask TiKV again.
+func (w *TxnWrapper) get(ctx context.Context, key []byte) ([]byte, error) {
+	if !w.inContext {
+		return w.KVTxn.Get(ctx, key)
+	}
+	values, err := w.KVTxn.BatchGet(ctx, [][]byte{key})
+	if err != nil {
+		return nil, err
+	}
+	value, found := values[string(key)]
+	if !found {
+		return nil, tikverr.ErrNotExist
+	}
+	return value, nil
 }
 
 func (store *TikvStore) getTxn(ctx context.Context) (*TxnWrapper, error) {
