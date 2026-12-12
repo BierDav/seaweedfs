@@ -72,14 +72,15 @@ type MasterOption struct {
 	VolumeGrowthDisabled    bool
 	// ReleaseAllocOnFirstReport lifts the post-mint allocation hold as soon as
 	// one full volume-server inventory has been applied, for setups whose
-	// embedded volume server is the only possible reporter (weed mini).
+	// embedded volume server is the only possible reporter.
 	// SingleVolumeReporter pins that reporter's ip:port; any other volume
 	// server trying to register is rejected.
 	ReleaseAllocOnFirstReport bool
 	SingleVolumeReporter      string
 	// ExpectedReporterAddr names the one volume server whose first clean full
-	// inventory lifts the post-mint allocation hold (a single-master weed
-	// server's embedded volume server). Other reporters are still admitted.
+	// inventory lifts the post-mint allocation hold (the embedded volume
+	// server of a single-master weed server or weed mini). Other reporters
+	// are still admitted.
 	ExpectedReporterAddr string
 }
 
@@ -354,14 +355,18 @@ func (ms *MasterServer) SetRaftServer(raftServer *RaftServer) {
 }
 
 func (ms *MasterServer) syncRaftForTopologyId(topologyId string) error {
+	return ms.syncRaftCommand(topology.NewMaxVolumeIdCommand(ms.Topo.GetMaxVolumeId(), topologyId))
+}
+
+func (ms *MasterServer) syncRaftCommand(command *topology.MaxVolumeIdCommand) error {
 	ms.Topo.RaftServerAccessLock.RLock()
 	defer ms.Topo.RaftServerAccessLock.RUnlock()
 
 	if ms.Topo.RaftServer != nil {
-		_, err := ms.Topo.RaftServer.Do(topology.NewMaxVolumeIdCommand(ms.Topo.GetMaxVolumeId(), topologyId))
+		_, err := ms.Topo.RaftServer.Do(command)
 		return err
 	} else if ms.Topo.HashicorpRaft != nil {
-		b, err := json.Marshal(topology.NewMaxVolumeIdCommand(ms.Topo.GetMaxVolumeId(), topologyId))
+		b, err := json.Marshal(command)
 		if err != nil {
 			return fmt.Errorf("failed marshal NewMaxVolumeIdCommand: %v", err)
 		}
@@ -402,16 +407,18 @@ func (ms *MasterServer) ensureTopologyId() {
 	glog.V(1).Infof("ensureTopologyId: current TopologyId after barrier: %s", currentId)
 
 	prevId := ms.Topo.GetTopologyId()
+	prevStartedAt := ms.Topo.GetStartedAt()
 
 	EnsureTopologyId(ms.Topo, func() bool {
 		return ms.Topo.IsLeader()
 	}, func(topologyId string) error {
 		return ms.syncRaftForTopologyId(topologyId)
 	})
+	EnsureStartedAt(ms.Topo, ms.Topo.IsLeader, ms.syncRaftCommand)
 
-	// If a new TopologyId was generated, take a snapshot so it survives
-	// raft state cleanup on future non-resume restarts.
-	if prevId == "" && ms.Topo.GetTopologyId() != "" {
+	// If a new TopologyId or StartedAt was recorded, take a snapshot so it
+	// survives raft state cleanup on future non-resume restarts.
+	if (prevId == "" && ms.Topo.GetTopologyId() != "") || (prevStartedAt == 0 && ms.Topo.GetStartedAt() != 0) {
 		ms.Topo.RaftServerAccessLock.RLock()
 		if ms.Topo.RaftServer != nil {
 			if err := ms.Topo.RaftServer.TakeSnapshot(); err != nil {
@@ -493,6 +500,7 @@ func (ms *MasterServer) startAdminScripts() {
 	var shellOptions shell.ShellOptions
 	shellOptions.GrpcDialOption = security.LoadClientTLS(v, "grpc.master")
 	shellOptions.Masters = &masterAddress
+	shellOptions.FilerTokenSource = security.FilerAdminToken
 
 	shellOptions.Directory = "/"
 	emptyFilerGroup := ""

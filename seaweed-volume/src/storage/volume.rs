@@ -122,6 +122,51 @@ fn exceeds_expected_compacted_size(expected_live_bytes: u64, dst_dat_size: u64) 
     expected_live_bytes > dst_dat_size
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct LiveTally {
+    count: u64,
+    bytes: u64,
+}
+
+impl LiveTally {
+    fn add(&mut self, size: Size) {
+        self.count += 1;
+        self.bytes += size.0.max(0) as u64;
+    }
+}
+
+fn is_live_index_entry(offset: Offset, size: Size) -> bool {
+    !offset.is_zero() && !size.is_deleted()
+}
+
+/// Fails when the copy did not account for every live entry of the snapshot,
+/// or the compacted .dat is short of them.
+fn check_compacted_against_snapshot(
+    id: VolumeId,
+    snapshot: LiveTally,
+    copied: LiveTally,
+    expired: LiveTally,
+    unreadable: LiveTally,
+    dst_dat_size: u64,
+) -> Result<(), String> {
+    let accounted = copied.count + expired.count + unreadable.count;
+    let dropped_bytes = expired.bytes + unreadable.bytes;
+    if accounted != snapshot.count || dropped_bytes > snapshot.bytes {
+        return Err(format!(
+            "volume {} compaction accounted for {} of {} live index entries ({} copied, {} expired, {} unreadable)",
+            id.0, accounted, snapshot.count, copied.count, expired.count, unreadable.count
+        ));
+    }
+    let expected_live_bytes = snapshot.bytes - dropped_bytes;
+    if exceeds_expected_compacted_size(expected_live_bytes, dst_dat_size) {
+        return Err(format!(
+            "volume {} unexpected new data size: {} does not match expected live content size {} from the pre-compaction snapshot",
+            id.0, dst_dat_size, expected_live_bytes
+        ));
+    }
+    Ok(())
+}
+
 /// Read and parse the needle at `offset` through `read_at`.
 fn read_needle_with(
     read_at: impl Fn(&mut [u8], u64) -> Result<(), VolumeError>,
@@ -286,6 +331,7 @@ pub struct VifEcShardConfig {
 /// Serde-compatible representation of OldVersionVolumeInfo for legacy .vif JSON deserialization.
 /// Matches Go's protobuf OldVersionVolumeInfo where `DestroyTime` maps to `expire_at_sec`.
 #[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct OldVersionVifVolumeInfo {
     #[serde(default)]
     pub files: Vec<VifRemoteFile>,
@@ -326,6 +372,8 @@ impl OldVersionVifVolumeInfo {
             read_only: self.read_only,
             ec_shard_config: None,
             read_only_can_delete: false,
+            vacuumed_max_file_key: 0,
+            vacuumed_compaction_revision: 0,
         }
     }
 }
@@ -356,6 +404,10 @@ pub struct VifVolumeInfo {
     pub ec_shard_config: Option<VifEcShardConfig>,
     #[serde(default, rename = "readOnlyCanDelete")]
     pub read_only_can_delete: bool,
+    #[serde(default, rename = "vacuumedMaxFileKey", with = "string_or_u64")]
+    pub vacuumed_max_file_key: u64,
+    #[serde(default, rename = "vacuumedCompactionRevision")]
+    pub vacuumed_compaction_revision: u32,
 }
 
 impl VifVolumeInfo {
@@ -388,6 +440,8 @@ impl VifVolumeInfo {
                 block_size: c.block_size,
             }),
             read_only_can_delete: pb.read_only_can_delete,
+            vacuumed_max_file_key: pb.vacuumed_max_file_key,
+            vacuumed_compaction_revision: pb.vacuumed_compaction_revision,
         }
     }
 
@@ -422,6 +476,8 @@ impl VifVolumeInfo {
                 }
             }),
             read_only_can_delete: self.read_only_can_delete,
+            vacuumed_max_file_key: self.vacuumed_max_file_key,
+            vacuumed_compaction_revision: self.vacuumed_compaction_revision,
         }
     }
 }
@@ -973,8 +1029,53 @@ fn needle_expired(n: &Needle) -> bool {
     now_ns >= expire_at_ns
 }
 
+/// Applies the volume TTL when the volume has one, and otherwise the needle's
+/// own TTL the way reads do.
+fn vacuum_ttl_expired(
+    n: &Needle,
+    volume_ttl: &crate::storage::needle::ttl::TTL,
+    now_secs: u64,
+) -> bool {
+    if !n.has_ttl() {
+        return false;
+    }
+    let ttl_minutes = volume_ttl.minutes();
+    if ttl_minutes == 0 {
+        return needle_expired(n);
+    }
+    n.last_modified > 0 && now_secs >= n.last_modified + (ttl_minutes as u64) * 60
+}
+
+/// What the heartbeat reports about a loaded volume's files.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VolumeStatus {
+    pub max_file_key: NeedleId,
+    pub dat_file_size: u64,
+    pub dat_file_mod_time: u64,
+    pub file_count: i64,
+    pub deleted_count: i64,
+    pub deleted_size: u64,
+    pub compaction_revision: u16,
+}
+
+/// What a compaction commit pins for status reads while it holds the volume.
+#[derive(Clone, Copy)]
+struct CommitStatus {
+    status: VolumeStatus,
+    disk_footprint: u64,
+}
+
+/// Lets `collect_status` read the live volume again once a commit is done.
+struct CommitStatusHold<'a>(&'a Mutex<Option<CommitStatus>>);
+
+impl Drop for CommitStatusHold<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
 /// Holds `Volume::is_compacting` set; dropping it clears the flag.
-struct CompactionClaim(Arc<AtomicBool>);
+pub(crate) struct CompactionClaim(Arc<AtomicBool>);
 
 impl CompactionClaim {
     fn try_claim(flag: &Arc<AtomicBool>) -> Option<Self> {
@@ -1036,11 +1137,11 @@ impl CompactionJob {
             .unwrap_or_default()
             .as_secs();
 
-        let entries = self.live_entries()?;
+        let (entries, snapshot) = self.live_entries()?;
 
-        let mut skipped_needles: u64 = 0;
-        let mut skipped_data_bytes: u64 = 0;
-        let mut expected_live_bytes: u64 = 0;
+        let mut copied = LiveTally::default();
+        let mut expired = LiveTally::default();
+        let mut unreadable = LiveTally::default();
         for (id, offset, size) in entries {
             // Progress callback
             if !progress_fn(offset.to_actual_offset()) {
@@ -1081,10 +1182,7 @@ impl CompactionJob {
                         e
                     ))));
                 }
-                skipped_needles += 1;
-                if size.is_valid() {
-                    skipped_data_bytes += size.0 as u64;
-                }
+                unreadable.add(size);
                 error!(
                     volume_id = self.id.0,
                     key = id.0,
@@ -1096,21 +1194,18 @@ impl CompactionJob {
                 continue;
             }
 
-            // Skip TTL-expired needles using the volume's TTL (matches Go's volume_vacuum.go)
-            if n.has_ttl() {
-                let ttl_minutes = self.super_block.ttl.minutes();
-                if ttl_minutes > 0 && n.last_modified > 0 {
-                    let expire_at = n.last_modified + (ttl_minutes as u64) * 60;
-                    if now >= expire_at {
-                        continue;
-                    }
-                }
+            if vacuum_ttl_expired(&n, &self.super_block.ttl, now) {
+                expired.add(size);
+                debug!(
+                    volume_id = self.id.0,
+                    key = id.0,
+                    offset = offset.to_actual_offset(),
+                    size = size.0,
+                    "vacuum: dropping TTL-expired needle"
+                );
+                continue;
             }
-
-            // Tally the live bytes from the frozen snapshot this loop copied
-            // from, not the live needle map. Unreadable needles return before
-            // this point, so no further skipped-byte adjustment is needed.
-            expected_live_bytes += size.0 as u64;
+            copied.add(size);
 
             // Write needle to destination
             let bytes = n.write_bytes(version);
@@ -1121,38 +1216,48 @@ impl CompactionJob {
             new_offset += bytes.len() as i64;
         }
 
-        if skipped_needles > 0 {
+        if unreadable.count > 0 {
             warn!(
                 volume_id = self.id.0,
-                skipped_needles,
-                skipped_data_bytes,
+                skipped_needles = unreadable.count,
+                skipped_data_bytes = unreadable.bytes,
                 "vacuum: dropped unreadable index entries during compaction"
+            );
+        }
+        if expired.count > 0 {
+            debug!(
+                volume_id = self.id.0,
+                expired_needles = expired.count,
+                expired_data_bytes = expired.bytes,
+                "vacuum: dropped TTL-expired needles"
             );
         }
 
         dst.sync_all()?;
 
-        if self.super_block.ttl.is_empty() {
-            let dst_dat_size = dst.metadata()?.len();
-            if exceeds_expected_compacted_size(expected_live_bytes, dst_dat_size) {
-                let _ = fs::remove_file(cpd_path);
-                let _ = fs::remove_file(cpx_path);
-                return Err(VolumeError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!(
-                        "volume {} unexpected new data size: {} does not match expected live content size {} from the pre-compaction snapshot",
-                        self.id.0, dst_dat_size, expected_live_bytes
-                    ),
-                )));
-            }
+        let dst_dat_size = dst.metadata()?.len();
+        if let Err(msg) = check_compacted_against_snapshot(
+            self.id,
+            snapshot,
+            copied,
+            expired,
+            unreadable,
+            dst_dat_size,
+        ) {
+            let _ = fs::remove_file(cpd_path);
+            let _ = fs::remove_file(cpx_path);
+            return Err(VolumeError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                msg,
+            )));
         }
 
         // Save new index
         new_nm.save_to_idx(cpx_path)?;
-        if skipped_needles > 0 {
+        if unreadable.count > 0 {
             crate::metrics::VACUUMING_DROPPED_NEEDLES_COUNTER
                 .with_label_values(&[&self.collection])
-                .inc_by(skipped_needles);
+                .inc_by(unreadable.count);
         }
 
         Ok(())
@@ -1161,9 +1266,12 @@ impl CompactionJob {
     /// Replay `.idx` up to the recorded size, as Go's `LoadFromIdx` does, and
     /// return the live entries in `.dat` order. A short read fails: treating
     /// it as the whole index would compact away every needle past it.
-    fn live_entries(&self) -> Result<Vec<(NeedleId, Offset, Size)>, VolumeError> {
+    /// Returns the live entries in offset order, and a tally of them taken
+    /// while replaying the rows, independently of the map traversal.
+    fn live_entries(&self) -> Result<(Vec<(NeedleId, Offset, Size)>, LiveTally), VolumeError> {
         let rows = self.idx_size / NEEDLE_MAP_ENTRY_SIZE as u64;
         let mut snapshot = CompactNeedleMap::new();
+        let mut live = LiveTally::default();
         let mut seen = 0u64;
         // Rows past the recorded size are makeup_diff's; do not read them.
         let mut reader = io::BufReader::new((&self.src_idx).take(self.idx_size));
@@ -1175,10 +1283,17 @@ impl CompactionJob {
                 Err(e) => return Err(e.into()),
             }
             let (key, offset, size) = idx_entry_from_bytes(&buf);
-            if offset.is_zero() || size.is_deleted() {
-                snapshot.delete(key, offset)?;
-            } else {
+            if let Some(prior) = snapshot.get(key)
+                && is_live_index_entry(prior.offset, prior.size)
+            {
+                live.count -= 1;
+                live.bytes -= prior.size.0.max(0) as u64;
+            }
+            if is_live_index_entry(offset, size) {
+                live.add(size);
                 snapshot.put(key, offset, size)?;
+            } else {
+                snapshot.delete(key, offset)?;
             }
             seen += 1;
         }
@@ -1194,13 +1309,13 @@ impl CompactionJob {
 
         let mut entries: Vec<(NeedleId, Offset, Size)> = Vec::new();
         let _ = snapshot.ascending_visit(|id, nv| {
-            if !nv.offset.is_zero() && !nv.size.is_deleted() {
+            if is_live_index_entry(nv.offset, nv.size) {
                 entries.push((id, nv.offset, nv.size));
             }
             Ok::<(), std::convert::Infallible>(())
         });
         entries.sort_by_key(|(_, offset, _)| *offset);
-        Ok(entries)
+        Ok((entries, live))
     }
 }
 
@@ -1670,6 +1785,11 @@ pub struct Volume {
     /// Shared with an in-flight `CompactionJob`, which runs off the store lock.
     is_compacting: Arc<AtomicBool>,
 
+    /// Go's statusLock and commitStatus: while a compaction commit holds the
+    /// volume, `collect_status` answers with the status it started from
+    /// instead of waiting out the reload.
+    commit_status: Mutex<Option<CommitStatus>>,
+
     /// Set by `close` under the write lease: the handle is detached from the
     /// store. An `Arc<Volume>` outliving its mount (unmount, delete, or a
     /// remount that published a replacement) must fail closed instead of
@@ -1823,6 +1943,7 @@ impl Volume {
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
+            commit_status: Mutex::new(None),
             closed: AtomicBool::new(false),
             compaction_byte_per_second: AtomicI64::new(0),
             io_errors: Arc::default(),
@@ -1880,6 +2001,7 @@ impl Volume {
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
+            commit_status: Mutex::new(None),
             closed: AtomicBool::new(false),
             compaction_byte_per_second: AtomicI64::new(0),
             io_errors: Arc::default(),
@@ -1908,6 +2030,21 @@ impl Volume {
     /// Returns true if the volume is currently being compacted.
     pub fn is_compacting(&self) -> bool {
         self.is_compacting.load(Ordering::Acquire)
+    }
+
+    /// Confirms a missing `.dat` while holding the compaction claim: a commit
+    /// on Windows removes the `.dat` before it renames the compacted one in.
+    /// `settled` is false when a compaction holds the claim and the check must
+    /// wait. Mirrors Go's dataFileMissing.
+    pub fn data_file_missing(&self) -> (bool, bool) {
+        let dat = self.file_name(".dat");
+        if Path::new(&dat).exists() {
+            return (false, true);
+        }
+        let Some(_claim) = CompactionClaim::try_claim(&self.is_compacting) else {
+            return (false, false);
+        };
+        (!Path::new(&dat).exists(), true)
     }
 
     /// True once `close` ran: this handle is detached and any operation that
@@ -3327,7 +3464,7 @@ impl Volume {
         Ok(Some(offset))
     }
 
-    fn check_writable(&self) -> Result<(), VolumeError> {
+    pub(crate) fn check_writable(&self) -> Result<(), VolumeError> {
         if self.is_closed() {
             return Err(VolumeError::NotFound);
         }
@@ -4151,6 +4288,13 @@ impl Volume {
 
     pub fn is_no_write_can_delete(&self) -> bool {
         self.no_write_flags().1
+    }
+
+    /// What the master is told: low disk space still lets deletes through,
+    /// only no_write_or_delete refuses them. Mirrors Go's reportedReadOnly.
+    pub fn reported_read_only(&self) -> (bool, bool) {
+        let (read_only, no_write_or_delete, _, _) = self.read_only_reasons();
+        (read_only, read_only && !no_write_or_delete)
     }
 
     pub fn last_compact_revision(&self) -> u16 {
@@ -5167,8 +5311,11 @@ impl Volume {
             if content.trim().is_empty() {
                 return Ok(false);
             }
-            // Try protobuf-JSON (Go-compatible VolumeInfo via VifVolumeInfo)
-            if let Ok(vif_info) = serde_json::from_str::<VifVolumeInfo>(&content) {
+            // VifVolumeInfo ignores unknown fields, so an old-format file would
+            // parse as it too and lose its DestroyTime.
+            if serde_json::from_str::<OldVersionVifVolumeInfo>(&content).is_err()
+                && let Ok(vif_info) = serde_json::from_str::<VifVolumeInfo>(&content)
+            {
                 let pb_info = vif_info.to_pb();
                 if pb_info.read_only {
                     if pb_info.read_only_can_delete {
@@ -5928,10 +6075,13 @@ impl Volume {
     /// exceeds the file size when the file was preallocated with
     /// `FALLOC_FL_KEEP_SIZE`.
     pub fn dat_allocated_size(&self) -> u64 {
+        Self::dat_allocated_size_io(&self.io.read().unwrap())
+    }
+
+    fn dat_allocated_size_io(io: &VolumeIo) -> u64 {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let io = self.io.read().unwrap();
             io.dat_file
                 .as_ref()
                 .and_then(|f| f.metadata().ok())
@@ -5939,13 +6089,72 @@ impl Volume {
         }
         #[cfg(not(unix))]
         {
+            let _ = io;
             0
         }
     }
 
     /// Get the modification time of the .dat file as Unix seconds.
     pub fn dat_file_mod_time(&self) -> u64 {
+        Self::dat_file_mod_time_io(&self.io.read().unwrap())
+    }
+
+    /// What the heartbeat reports about the volume's files. Mirrors Go's
+    /// collectStatus.
+    pub fn collect_status(&self) -> VolumeStatus {
+        let held = self.commit_status.lock().unwrap();
+        if let Some(pinned) = *held {
+            return pinned.status;
+        }
         let io = self.io.read().unwrap();
+        drop(held);
+        let nm = io.nm.as_ref();
+        VolumeStatus {
+            max_file_key: nm.map_or(NeedleId(0), |nm| nm.max_file_key()),
+            dat_file_size: self.current_dat_file_size_io(&io).unwrap_or(0),
+            dat_file_mod_time: Self::dat_file_mod_time_io(&io),
+            file_count: nm.map_or(0, |nm| nm.file_count()),
+            deleted_count: nm.map_or(0, |nm| nm.deleted_count()),
+            deleted_size: nm.map_or(0, |nm| nm.deleted_size()),
+            compaction_revision: self.super_block.read().unwrap().compaction_revision,
+        }
+    }
+
+    /// Pins what `collect_status` reports to the status a compaction commit
+    /// starts from, until the returned guard drops. The commit closes the
+    /// files and reloads the compacted ones under the `io` write lock, which
+    /// on a large volume outlasts the master's heartbeat timeout, and the
+    /// heartbeat reads every volume of the server in turn. Mirrors Go's
+    /// holdStatusForCommit.
+    fn hold_status_for_commit(&self) -> CommitStatusHold<'_> {
+        let status = self.collect_status();
+        let disk_footprint = self.disk_footprint();
+        *self.commit_status.lock().unwrap() = Some(CommitStatus {
+            status,
+            disk_footprint,
+        });
+        CommitStatusHold(&self.commit_status)
+    }
+
+    /// The .dat and .idx bytes `DiskLocation::unused_space` counts against
+    /// the volume, a preallocated .dat in full. While a commit holds the
+    /// volume it is the footprint the commit started from. Mirrors Go's
+    /// diskFootprint.
+    pub fn disk_footprint(&self) -> u64 {
+        let held = self.commit_status.lock().unwrap();
+        if let Some(pinned) = *held {
+            return pinned.disk_footprint;
+        }
+        let io = self.io.read().unwrap();
+        drop(held);
+        let dat_size = self
+            .current_dat_file_size_io(&io)
+            .unwrap_or(0)
+            .max(Self::dat_allocated_size_io(&io));
+        dat_size + io.nm.as_ref().map_or(0, |nm| nm.index_file_size())
+    }
+
+    fn dat_file_mod_time_io(io: &VolumeIo) -> u64 {
         if let Some(dat_file) = io.dat_file.as_ref() {
             dat_file
                 .metadata()
@@ -6058,6 +6267,7 @@ impl Volume {
     /// Commit a previously completed compaction: swap .cpd/.cpx to .dat/.idx and reload.
     /// Matches Go's isCompactionInProgress CompareAndSwap guard.
     pub fn commit_compact(&self) -> Result<(), VolumeError> {
+        let claim = self.claim_compaction()?;
         // Go parity: CommitCompact holds dataFileAccessLock, so the swap waits
         // out leased readers (a fast-read stream leases for its whole body).
         // Try-lock for callers that hold the store write lock; blocking there
@@ -6080,21 +6290,24 @@ impl Volume {
                 COMMIT_WAITS_FOR_READS,
             )));
         };
-        self.commit_compact_held()
+        self.commit_compact_held(&claim)
     }
 
-    /// `commit_compact` for callers already holding `data_file_sync_lock`
-    /// and the write lease — the swap must not land between a durable
-    /// write's append and its publish.
-    pub(crate) fn commit_compact_held(&self) -> Result<(), VolumeError> {
+    /// Claims the volume for a commit before its locks are taken, as Go's
+    /// CommitCompact does, so a delete refuses it instead of waiting it out.
+    pub(crate) fn claim_compaction(&self) -> Result<CompactionClaim, VolumeError> {
+        CompactionClaim::try_claim(&self.is_compacting).ok_or_else(|| self.compacting_error())
+    }
+
+    /// `commit_compact` for callers already holding the claim,
+    /// `data_file_sync_lock` and the write lease — the swap must not land
+    /// between a durable write's append and its publish.
+    pub(crate) fn commit_compact_held(&self, _claim: &CompactionClaim) -> Result<(), VolumeError> {
         // A handle detached between lookup and lease must not swap compacted
         // files over the ones its remounted replacement now owns.
         if self.is_closed() {
             return Err(VolumeError::NotFound);
         }
-        let Some(_claim) = CompactionClaim::try_claim(&self.is_compacting) else {
-            return Err(self.compacting_error());
-        };
         // The reload would read the remote object through the compacted .idx.
         if self.has_remote_file() {
             let _ = fs::remove_file(self.file_name(".cpd"));
@@ -6108,6 +6321,7 @@ impl Volume {
     }
 
     fn do_commit_compact(&self) -> Result<(), VolumeError> {
+        let _status_hold = self.hold_status_for_commit();
         // A duplicate commit must fail before it closes the live files.
         self.check_compact_files()?;
         if let Err(e) = self.makeup_diff() {
@@ -6121,8 +6335,9 @@ impl Volume {
         }
 
         // Close current files
-        {
+        let vacuum_record = {
             let mut io = self.io.write().unwrap();
+            let vacuum_record = self.vacuum_record_to_keep(io.nm.as_ref());
             if let Some(ref mut nm) = io.nm {
                 nm.close();
             }
@@ -6132,7 +6347,8 @@ impl Volume {
             }
             io.dat_file = None;
             io.remote_dat_file = None;
-        }
+            vacuum_record
+        };
         #[cfg(test)]
         commit_swap_hook::fire(self.id);
 
@@ -6144,6 +6360,9 @@ impl Volume {
         // compacts to empty.
         self.write_compact_commit_marker()?;
         self.apply_compact_swap()?;
+        if let Some((max_key, revision)) = vacuum_record {
+            self.record_vacuumed_max_file_key(max_key, revision);
+        }
 
         // The write watermark already equals what recover_last_modified_ts
         // would rescan, so keep the clock instead of paying for the scan
@@ -6163,6 +6382,41 @@ impl Volume {
         load_result?;
 
         Ok(())
+    }
+
+    /// The largest needle id this vacuum could erase, live or deleted, and the
+    /// compaction revision it produces. None once a vacuum of the volume went
+    /// unrecorded: its erased ids are unknown.
+    fn vacuum_record_to_keep(&self, nm: Option<&NeedleMap>) -> Option<(u64, u32)> {
+        let nm = nm?;
+        let revision = self.super_block.read().unwrap().compaction_revision;
+        let vi = self.volume_info.read().unwrap();
+        let mut max_key: u64 = nm.max_file_key().into();
+        if revision > 0 {
+            if vi.vacuumed_compaction_revision != revision as u32 {
+                return None;
+            }
+            max_key = max_key.max(vi.vacuumed_max_file_key);
+        }
+        Some((max_key, revision.wrapping_add(1) as u32))
+    }
+
+    /// Saved after the swap: a record that misses the swap keeps the old
+    /// revision, and volume.check.disk trusts it only at the live one.
+    fn record_vacuumed_max_file_key(&self, max_key: u64, revision: u32) {
+        {
+            let mut vi = self.volume_info.write().unwrap();
+            vi.vacuumed_max_file_key = max_key;
+            vi.vacuumed_compaction_revision = revision;
+        }
+        if let Err(e) = self.save_vif() {
+            warn!(
+                "volume {}: record the vacuumed needle ids in {}: {}",
+                self.id,
+                self.vif_path(),
+                e
+            );
+        }
     }
 
     /// Write and fsync the .cpc marker, then fsync the directory so the marker
@@ -6595,8 +6849,12 @@ impl Volume {
     ) -> Result<(), VolumeError> {
         // Go's Destroy holds dataFileAccessLock: file unlinking must exclude
         // in-flight I/O from a shared handle, not just borrow exclusivity.
+        // Callers hold the store write guard and a commit claims the volume
+        // before it waits out leased readers, so claim first and refuse it.
+        let claim = self.claim_compaction()?;
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _guard = self.data_file_access_control.write_lock();
+        drop(claim);
         // Either enabled check may pass: a volume with no live data qualifies
         // whether it reads empty or as all garbage. Byte counters, not counts:
         // index rows and live tallies drift apart on reload.
@@ -6696,6 +6954,12 @@ impl Volume {
     #[cfg(test)]
     pub(crate) fn io_read_for_test(&self) -> std::sync::RwLockReadGuard<'_, VolumeIo> {
         self.io.read().unwrap()
+    }
+
+    /// Holds `io` the way a compaction commit's reload does.
+    #[cfg(test)]
+    pub(crate) fn io_write_for_test(&self) -> std::sync::RwLockWriteGuard<'_, VolumeIo> {
+        self.io.write().unwrap()
     }
 
     /// Holds the lock a write waits on behind another write's fsync.
@@ -10984,6 +11248,121 @@ mod tests {
         v.cleanup_compact().unwrap();
     }
 
+    fn write_ids(v: &Volume, ids: &[u64]) {
+        for &id in ids {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(id as u32),
+                data: format!("data-{}", id).into_bytes(),
+                data_size: format!("data-{}", id).len() as u32,
+                ..Needle::default()
+            };
+            v.write_needle(&mut n, true, false).unwrap();
+        }
+    }
+
+    fn delete_ids(v: &Volume, ids: &[u64]) {
+        for &id in ids {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(id as u32),
+                ..Needle::default()
+            };
+            v.delete_needle(&mut n, false).unwrap();
+        }
+    }
+
+    fn vacuum(v: &Volume) {
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        v.commit_compact().unwrap();
+    }
+
+    fn vacuum_record_on_disk(v: &Volume) -> (u64, u32) {
+        let vif: VifVolumeInfo =
+            serde_json::from_str(&fs::read_to_string(v.vif_path()).unwrap()).unwrap();
+        (vif.vacuumed_max_file_key, vif.vacuumed_compaction_revision)
+    }
+
+    fn assert_vacuum_record(v: &Volume, want: (u64, u32), when: &str) {
+        let vi = v.volume_info();
+        assert_eq!(
+            (vi.vacuumed_max_file_key, vi.vacuumed_compaction_revision),
+            want,
+            "{}: in memory",
+            when
+        );
+        assert_eq!(vacuum_record_on_disk(v), want, "{}: in the .vif", when);
+    }
+
+    #[test]
+    fn test_vacuum_records_largest_needle_id_it_could_have_erased() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+        assert_eq!(v.volume_info().vacuumed_max_file_key, 0);
+
+        write_ids(&v, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        delete_ids(&v, &[8, 9, 10]);
+        vacuum(&v);
+        for id in 8..=10u64 {
+            let mut n = Needle {
+                id: NeedleId(id),
+                ..Needle::default()
+            };
+            assert!(v.read_needle(&mut n).is_err(), "id {} survived", id);
+        }
+        assert_vacuum_record(&v, (10, 1), "after the first vacuum");
+
+        write_ids(&v, &[11, 12]);
+        delete_ids(&v, &[12]);
+        vacuum(&v);
+        assert_vacuum_record(&v, (12, 2), "after the second vacuum");
+
+        delete_ids(&v, &[11]);
+        vacuum(&v);
+        assert_vacuum_record(&v, (12, 3), "after a vacuum of smaller ids");
+
+        v.close();
+        drop(v);
+        let v = make_test_volume(dir);
+        assert_vacuum_record(&v, (12, 3), "after a reload");
+    }
+
+    #[test]
+    fn test_vacuum_after_unrecorded_vacuum_records_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+        write_ids(&v, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        delete_ids(&v, &[9]);
+        vacuum(&v);
+        assert_vacuum_record(&v, (9, 1), "after the first vacuum");
+
+        // as a vacuum that kept no record leaves it: the revision moved on
+        v.volume_info.write().unwrap().vacuumed_compaction_revision = 0;
+        v.save_vif().unwrap();
+
+        delete_ids(&v, &[8]);
+        vacuum(&v);
+        assert_eq!(v.super_block().compaction_revision, 2);
+        assert_vacuum_record(&v, (9, 0), "after a vacuum past an unrecorded one");
+    }
+
+    #[test]
+    fn test_vif_vacuum_record_round_trips_go_json() {
+        let go = r#"{"files":[],"version":3,"replication":"000","bytesOffset":4,"datFileSize":"0","expireAtSec":"0","readOnly":false,"readOnlyCanDelete":false,"vacuumedMaxFileKey":"12","vacuumedCompactionRevision":3}"#;
+        let pb = serde_json::from_str::<VifVolumeInfo>(go).unwrap().to_pb();
+        assert_eq!(pb.vacuumed_max_file_key, 12);
+        assert_eq!(pb.vacuumed_compaction_revision, 3);
+        let back = serde_json::to_string(&VifVolumeInfo::from_pb(&pb)).unwrap();
+        assert!(back.contains(r#""vacuumedMaxFileKey":"12""#), "{}", back);
+        assert!(
+            back.contains(r#""vacuumedCompactionRevision":3"#),
+            "{}",
+            back
+        );
+    }
+
     /// Guards the copy-phase integrity check against regressing into
     /// double-subtracting skipped bytes: expected_live_bytes already excludes
     /// needles dropped as unreadable (they continue before the tally), so the
@@ -11040,6 +11419,148 @@ mod tests {
         };
         v.read_needle(&mut got).unwrap();
         assert_eq!(got.data, b"late-write");
+    }
+
+    #[test]
+    fn test_compact_by_index_keeps_unexpired_needle_ttl_on_plain_volume() {
+        use crate::storage::needle::ttl::TTL;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+
+        for i in 1..=8u64 {
+            let mut n = Needle {
+                id: NeedleId(i),
+                cookie: Cookie(i as u32),
+                data: format!("data-{}", i).into_bytes(),
+                data_size: format!("data-{}", i).len() as u32,
+                ..Needle::default()
+            };
+            v.write_needle(&mut n, true, false).unwrap();
+        }
+        let mut n = Needle {
+            id: NeedleId(100),
+            cookie: Cookie(100),
+            data: b"own-ttl".to_vec(),
+            data_size: 7,
+            ttl: Some(TTL::read("7d").unwrap()),
+            last_modified: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            ..Needle::default()
+        };
+        n.set_has_ttl();
+        n.set_has_last_modified_date();
+        v.write_needle(&mut n, true, false).unwrap();
+
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        v.commit_compact().unwrap();
+
+        let mut got = Needle {
+            id: NeedleId(100),
+            cookie: Cookie(100),
+            ..Needle::default()
+        };
+        v.read_needle(&mut got).unwrap();
+        assert_eq!(got.data, b"own-ttl");
+    }
+
+    #[test]
+    fn test_vacuum_ttl_expired() {
+        use crate::storage::needle::ttl::TTL;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let ttl_7d = TTL::read("7d").unwrap();
+        let ttl_1h = TTL::read("1h").unwrap();
+        let ttl_needle = |ttl: TTL, age_secs: u64| {
+            let mut n = Needle {
+                ttl: Some(ttl),
+                last_modified: now.as_secs() - age_secs,
+                append_at_ns: (now.as_nanos() as u64) - age_secs * 1_000_000_000,
+                ..Needle::default()
+            };
+            n.set_has_ttl();
+            n.set_has_last_modified_date();
+            n
+        };
+        let secs = now.as_secs();
+        assert!(!vacuum_ttl_expired(&Needle::default(), &ttl_1h, secs));
+        assert!(!vacuum_ttl_expired(
+            &ttl_needle(ttl_7d, 3600),
+            &TTL::EMPTY,
+            secs
+        ));
+        assert!(vacuum_ttl_expired(
+            &ttl_needle(ttl_1h, 7200),
+            &TTL::EMPTY,
+            secs
+        ));
+        assert!(!vacuum_ttl_expired(
+            &ttl_needle(TTL::EMPTY, 172800),
+            &TTL::EMPTY,
+            secs
+        ));
+        assert!(!vacuum_ttl_expired(
+            &ttl_needle(ttl_1h, 1800),
+            &ttl_1h,
+            secs
+        ));
+        assert!(vacuum_ttl_expired(&ttl_needle(ttl_7d, 7200), &ttl_1h, secs));
+    }
+
+    #[test]
+    fn test_compact_by_index_checks_ttl_volume() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let ttl = crate::storage::needle::ttl::TTL::read("1h").unwrap();
+        let v = make_ttl_volume(dir, ttl);
+        for i in 1..=8u64 {
+            let mut n = Needle {
+                id: NeedleId(i),
+                cookie: Cookie(i as u32),
+                data: format!("data-{}", i).into_bytes(),
+                data_size: format!("data-{}", i).len() as u32,
+                ..Needle::default()
+            };
+            v.write_needle(&mut n, true, false).unwrap();
+        }
+
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        v.commit_compact().unwrap();
+
+        for i in 1..=8u64 {
+            let mut got = Needle {
+                id: NeedleId(i),
+                cookie: Cookie(i as u32),
+                ..Needle::default()
+            };
+            v.read_needle(&mut got).unwrap();
+            assert_eq!(got.data, format!("data-{}", i).into_bytes());
+        }
+    }
+
+    #[test]
+    fn test_check_compacted_against_snapshot() {
+        let tally = |count, bytes| LiveTally { count, bytes };
+        let none = LiveTally::default();
+        let snapshot = tally(4, 400);
+        let check = |copied, expired, unreadable, dst| {
+            check_compacted_against_snapshot(
+                VolumeId(1),
+                snapshot,
+                copied,
+                expired,
+                unreadable,
+                dst,
+            )
+        };
+        assert!(check(tally(4, 400), none, none, 500).is_ok());
+        assert!(check(tally(2, 200), tally(1, 100), tally(1, 100), 260).is_ok());
+        // A traversal that skipped entries.
+        assert!(check(tally(2, 200), none, none, 260).is_err());
+        // A short write.
+        assert!(check(tally(4, 400), none, none, 300).is_err());
+        assert!(check(none, tally(2, 300), tally(2, 300), 8).is_err());
     }
 
     #[test]
@@ -13527,5 +14048,34 @@ mod tests {
         };
         v.read_needle(&mut n1).unwrap();
         assert_eq!(n1.data, b"data-1");
+    }
+
+    #[test]
+    fn test_load_vif_reads_the_old_format_destroy_time() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        {
+            let _v = make_test_volume(dir);
+            std::fs::write(
+                format!("{}/1.vif", dir),
+                format!(
+                    r#"{{"files":[],"version":3,"replication":"000","BytesOffset":{},"datFileSize":"0","DestroyTime":"4102444800","readOnly":true}}"#,
+                    OFFSET_SIZE
+                ),
+            )
+            .unwrap();
+        }
+
+        let v = Volume::new(
+            dir,
+            dir,
+            VolumeId(1),
+            NeedleMapKind::InMemory,
+            &VolumeSpec::default(),
+        )
+        .unwrap();
+
+        assert_eq!(v.volume_info().expire_at_sec, 4102444800);
+        assert!(v.volume_info().read_only);
     }
 }

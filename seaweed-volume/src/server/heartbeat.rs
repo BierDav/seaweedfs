@@ -4,9 +4,8 @@
 //! matching Go's `server/volume_grpc_client_to_master.go`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::broadcast;
@@ -17,6 +16,7 @@ use super::volume_server::{VolumeServerState, to_http_address};
 use crate::pb::master_pb;
 use crate::pb::volume_server_pb;
 use crate::remote_storage::s3_tier::{S3TierBackend, S3TierConfig};
+use crate::storage::erasure_coding::ec_shard::EcShardDiskCheck;
 use crate::storage::store::Store;
 use crate::storage::types::{NeedleId, VolumeId};
 use crate::storage::volume_report::VolumeReportKey;
@@ -1038,6 +1038,31 @@ async fn maybe_adjust_volume_max(
     .await
 }
 
+static EC_SHARD_CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Runs `check` over the mounted EC shards on its own thread, unless the
+/// last one is still running; whether it started.
+fn start_ec_shard_check(state: &Arc<VolumeServerState>, check: fn(&[EcShardDiskCheck])) -> bool {
+    if EC_SHARD_CHECK_RUNNING.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let state = state.clone();
+    // A plain thread, not spawn_blocking: runtime shutdown waits for
+    // blocking tasks, and a stat on a hung disk may never return.
+    let spawned = std::thread::Builder::new()
+        .name("ec-shard-check".into())
+        .spawn(move || {
+            let shards = state.store.read().unwrap().ec_shard_disk_checks();
+            check(&shards);
+            EC_SHARD_CHECK_RUNNING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        EC_SHARD_CHECK_RUNNING.store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
+
 /// The EC heartbeat and the shard list later deltas are diffed against,
 /// under one guard so no mount lands between them unreported.
 async fn ec_tick_pass(
@@ -1050,6 +1075,9 @@ async fn ec_tick_pass(
     ),
     tokio::task::JoinError,
 > {
+    start_ec_shard_check(state, |shards| {
+        Store::check_mounted_ec_shards(shards);
+    });
     off_runtime(config, state, |config, state| {
         let store = state.store.read().unwrap();
         (
@@ -1141,7 +1169,7 @@ fn apply_volume_actions_to(store: &mut Store, actions: VolumeActions) {
         };
         let still_expired = loc.find_volume(vid).is_some_and(|vol| {
             !vol.should_quarantine()
-                && vol.is_expired(vol.dat_file_size().unwrap_or(0), volume_size_limit)
+                && vol.is_expired(vol.collect_status().dat_file_size, volume_size_limit)
                 && vol.is_expired_long_enough(MAX_TTL_VOLUME_REMOVAL_DELAY)
         });
         if still_expired {
@@ -1335,12 +1363,12 @@ fn build_heartbeat_with_ec_status(
             loc.disk_free_bytes.load(Ordering::Relaxed);
 
         for (_, vol) in loc.iter_volumes() {
-            let cur_max = vol.max_file_key();
-            if cur_max > max_file_key {
-                max_file_key = cur_max;
+            let status = vol.collect_status();
+            if status.max_file_key > max_file_key {
+                max_file_key = status.max_file_key;
             }
 
-            let volume_size = vol.dat_file_size().unwrap_or(0);
+            let volume_size = status.dat_file_size;
             let mut should_delete_volume = false;
 
             if vol.should_quarantine() {
@@ -1362,7 +1390,7 @@ fn build_heartbeat_with_ec_status(
                 // whose .dat legitimately lives in cloud storage. Only a present .dat is
                 // cached for 30s; a missing one is re-checked every heartbeat so the volume
                 // stays suppressed until the file returns. See issues/10004
-                if vol.file_count() > 0 && !vol.has_remote_file() {
+                if status.file_count > 0 && !vol.has_remote_file() {
                     const DISK_CHECK_INTERVAL_NS: i64 = 30 * 1_000_000_000;
                     let now_ns = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -1371,7 +1399,8 @@ fn build_heartbeat_with_ec_status(
                     if now_ns - vol.last_disk_check_ns.load(Ordering::Relaxed)
                         > DISK_CHECK_INTERVAL_NS
                     {
-                        if !Path::new(&vol.file_name(".dat")).exists() {
+                        let (missing, settled) = vol.data_file_missing();
+                        if missing {
                             warn!(
                                 "Volume {}: data file {} missing (held open as deleted FD) - not reporting to master",
                                 vol.id.0,
@@ -1379,28 +1408,31 @@ fn build_heartbeat_with_ec_status(
                             );
                             continue;
                         }
-                        vol.last_disk_check_ns.store(now_ns, Ordering::Relaxed);
+                        if settled {
+                            vol.last_disk_check_ns.store(now_ns, Ordering::Relaxed);
+                        }
                     }
                 }
 
                 let (remote_storage_name, remote_storage_key) = vol.remote_storage_name_key();
+                let (read_only, read_only_can_delete) = vol.reported_read_only();
                 let volume_message = master_pb::VolumeInformationMessage {
                     id: vol.id.0,
                     size: volume_size,
                     collection: vol.collection.clone(),
-                    file_count: vol.file_count() as u64,
-                    delete_count: vol.deleted_count() as u64,
-                    deleted_byte_count: vol.deleted_size(),
-                    read_only: vol.is_read_only(),
-                    read_only_can_delete: vol.is_no_write_can_delete(),
+                    file_count: status.file_count as u64,
+                    delete_count: status.deleted_count as u64,
+                    deleted_byte_count: status.deleted_size,
+                    read_only,
+                    read_only_can_delete,
                     replica_placement: vol.super_block().replica_placement.to_byte() as u32,
                     version: vol.super_block().version.0 as u32,
                     ttl: vol.super_block().ttl.to_u32(),
-                    compact_revision: vol.super_block().compaction_revision as u32,
+                    compact_revision: status.compaction_revision as u32,
                     // The .dat mtime, as Go reports: the shell's quiet-period
                     // gates read this as "last touched", which a delete has to
                     // count towards even though the TTL clock ignores it.
-                    modified_at_second: vol.dat_file_mod_time() as i64,
+                    modified_at_second: status.dat_file_mod_time as i64,
                     disk_type: loc.disk_type.to_string(),
                     disk_id: disk_id as u32,
                     remote_storage_name,
@@ -1431,7 +1463,7 @@ fn build_heartbeat_with_ec_status(
             if !should_delete_volume {
                 let entry = disk_sizes.entry(vol.collection.clone()).or_insert((0, 0));
                 entry.0 += volume_size;
-                entry.1 += vol.deleted_size();
+                entry.1 += status.deleted_size;
             }
 
             // An entry here is what says the collection is still on this
@@ -1837,6 +1869,43 @@ mod tests {
             heartbeat.max_volume_counts[&DiskType::HardDrive.to_string()],
             1
         );
+    }
+
+    #[test]
+    fn test_build_heartbeat_low_disk_volume_reports_can_delete() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                3,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                vec![],
+            )
+            .unwrap();
+        store
+            .add_volume(VolumeId(7), DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        store.locations[0]
+            .is_disk_space_low
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let heartbeat = build_heartbeat(&test_config(), &mut store);
+        assert!(heartbeat.volumes[0].read_only);
+        assert!(heartbeat.volumes[0].read_only_can_delete);
+
+        store
+            .find_volume(VolumeId(7))
+            .unwrap()
+            .1
+            .set_no_write_or_delete(true);
+        let heartbeat = build_heartbeat(&test_config(), &mut store);
+        assert!(heartbeat.volumes[0].read_only);
+        assert!(!heartbeat.volumes[0].read_only_can_delete);
     }
 
     #[test]
@@ -2694,6 +2763,73 @@ mod tests {
         assert_eq!(shards.len(), 1);
     }
 
+    static STALLED_CHECK_STARTED: AtomicBool = AtomicBool::new(false);
+    static STALLED_CHECK_RELEASED: AtomicBool = AtomicBool::new(false);
+
+    fn stalled_ec_shard_check(_: &[EcShardDiskCheck]) {
+        STALLED_CHECK_STARTED.store(true, Ordering::SeqCst);
+        while !STALLED_CHECK_RELEASED.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    // A disk check stuck on a hung disk holds no store guard: a writer gets
+    // the store, the tick still reports, and no second check starts.
+    #[tokio::test]
+    async fn test_ec_tick_pass_runs_past_a_stalled_disk_check() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let mut store = reporting_store(dir, 0);
+        std::fs::write(format!("{}/ec_tick_stalled_check_43.ec00", dir), b"shard").unwrap();
+        std::fs::write(format!("{}/ec_tick_stalled_check_43.ecx", dir), [0u8; 16]).unwrap();
+        store.locations[0]
+            .mount_ec_shards(VolumeId(43), "ec_tick_stalled_check", &[0], "")
+            .unwrap();
+        let state = test_state_with_store(store);
+
+        while !start_ec_shard_check(&state, stalled_ec_shard_check) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        while !STALLED_CHECK_STARTED.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let (wrote_tx, wrote_rx) = std::sync::mpsc::channel();
+        {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                drop(state.store.write().unwrap());
+                let _ = wrote_tx.send(());
+            });
+        }
+        wrote_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the stalled disk check kept the store guard");
+        let (heartbeat, shards) = tokio::time::timeout(
+            Duration::from_secs(10),
+            ec_tick_pass(&test_config(), &state),
+        )
+        .await
+        .expect("the EC tick waited for the stalled disk check")
+        .unwrap();
+        let still_one_check = EC_SHARD_CHECK_RUNNING.load(Ordering::SeqCst);
+        STALLED_CHECK_RELEASED.store(true, Ordering::SeqCst);
+
+        assert_eq!(heartbeat.ec_shards.len(), 1);
+        assert_eq!(shards.len(), 1);
+        assert!(
+            still_one_check,
+            "a second disk check ran beside the stalled one"
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while EC_SHARD_CHECK_RUNNING.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the released check did not finish");
+    }
+
     #[tokio::test]
     async fn test_volume_max_adjustment_waits_for_the_store_off_the_runtime() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2950,6 +3086,237 @@ mod tests {
         assert!(
             !fresh.is_no_write_or_delete(),
             "a fresh copy was quarantined"
+        );
+    }
+
+    // The recheck runs under the store write lock inside the heartbeat, so a
+    // TTL volume that comes due mid-commit must not wait out the reload.
+    #[test]
+    fn test_expiry_recheck_does_not_wait_for_a_commit() {
+        use crate::storage::needle::needle::Needle;
+        use crate::storage::types::{Cookie, NeedleId};
+        use std::sync::Mutex;
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let vid = VolumeId(1366);
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                8,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+        store.volume_size_limit.store(1, Ordering::Relaxed);
+        store
+            .add_volume(
+                vid,
+                DiskType::HardDrive,
+                &VolumeSpec {
+                    ttl: Some(crate::storage::needle::ttl::TTL::read("20m").unwrap()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut n = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(1),
+            data_size: 4,
+            data: b"live".to_vec(),
+            ..Needle::default()
+        };
+        store.write_volume_needle(vid, &mut n, true).unwrap();
+        store.compact_volume(vid, 0, 0, |_| true).unwrap();
+        let (_, vol) = store.find_volume(vid).unwrap();
+        vol.set_last_modified_ts_for_test(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                .saturating_sub(30 * 60),
+        );
+
+        let (entered, in_window) = channel();
+        let (release, released) = channel::<()>();
+        let (entered, released) = (Mutex::new(entered), Mutex::new(released));
+        let _hook = crate::storage::volume::commit_swap_hook::register(vid, move || {
+            entered.lock().unwrap().send(()).unwrap();
+            released.lock().unwrap().recv().unwrap();
+        });
+        let committing = vol.clone();
+        let commit = std::thread::spawn(move || {
+            let claim = committing.claim_compaction()?;
+            let _sync_guard = committing.data_file_sync_lock().lock().unwrap();
+            let _lease = committing.instance().write_lock();
+            committing.commit_compact_held(&claim)
+        });
+        in_window
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the commit never reached its swap window");
+        let reload = vol.io_write_for_test();
+
+        let (applied, done) = channel();
+        let recheck = std::thread::spawn(move || {
+            apply_volume_actions_to(
+                &mut store,
+                VolumeActions {
+                    delete_expired: vec![(0, vid)],
+                    ..Default::default()
+                },
+            );
+            let _ = applied.send(());
+            store
+        });
+        let waited = done.recv_timeout(Duration::from_secs(5)).is_err();
+        drop(reload);
+        release.send(()).unwrap();
+        commit.join().unwrap().unwrap();
+        let store = recheck.join().unwrap();
+        assert!(!waited, "the expiry recheck waited for the commit");
+        assert!(store.has_volume(vid), "the volume was deleted mid-commit");
+    }
+
+    // The vacuum-commit RPC takes the sync lock and then waits out leased
+    // readers before it marks the volume compacting; an expiry deletion in
+    // that window must not wait for it under the store write lock.
+    #[test]
+    fn test_expiry_deletion_does_not_wait_for_a_commit_waiting_on_readers() {
+        use crate::storage::needle::needle::Needle;
+        use crate::storage::types::{Cookie, NeedleId};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let vid = VolumeId(1367);
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                8,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+        store.volume_size_limit.store(1, Ordering::Relaxed);
+        store
+            .add_volume(
+                vid,
+                DiskType::HardDrive,
+                &VolumeSpec {
+                    ttl: Some(crate::storage::needle::ttl::TTL::read("20m").unwrap()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut n = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(1),
+            data_size: 4,
+            data: b"live".to_vec(),
+            ..Needle::default()
+        };
+        store.write_volume_needle(vid, &mut n, true).unwrap();
+        store.compact_volume(vid, 0, 0, |_| true).unwrap();
+        let (_, vol) = store.find_volume(vid).unwrap();
+        vol.set_last_modified_ts_for_test(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                .saturating_sub(30 * 60),
+        );
+
+        let reader = vol.instance().read_lock();
+        let committing = vol.clone();
+        let commit = std::thread::spawn(move || {
+            let claim = committing.claim_compaction()?;
+            let _sync_guard = committing.data_file_sync_lock().lock().unwrap();
+            let _lease = committing.instance().write_lock();
+            committing.commit_compact_held(&claim)
+        });
+        while vol.data_file_sync_lock().try_lock().is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let (applied, done) = channel();
+        let recheck = std::thread::spawn(move || {
+            apply_volume_actions_to(
+                &mut store,
+                VolumeActions {
+                    delete_expired: vec![(0, vid)],
+                    ..Default::default()
+                },
+            );
+            let _ = applied.send(());
+            store
+        });
+        let waited = done.recv_timeout(Duration::from_secs(5)).is_err();
+        drop(reader);
+        commit.join().unwrap().unwrap();
+        let store = recheck.join().unwrap();
+        assert!(!waited, "the expiry deletion waited for the commit");
+        assert!(store.has_volume(vid), "the volume was deleted mid-commit");
+    }
+
+    // The commit-start status keeps the volume reported while a commit runs,
+    // so the missing-.dat check must not drop it in the gap of a Windows swap.
+    #[test]
+    fn test_compacting_volume_is_not_taken_for_phantom() {
+        use crate::storage::needle::needle::Needle;
+        use crate::storage::types::{Cookie, NeedleId};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let vid = VolumeId(1368);
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                8,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+        store
+            .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        let mut n = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(1),
+            data_size: 4,
+            data: b"live".to_vec(),
+            ..Needle::default()
+        };
+        store.write_volume_needle(vid, &mut n, true).unwrap();
+        let (_, vol) = store.find_volume(vid).unwrap();
+        let dat = vol.file_name(".dat");
+        let swapping = format!("{dat}.swapping");
+        std::fs::rename(&dat, &swapping).unwrap();
+
+        let claim = vol.claim_compaction().unwrap();
+        let during = build_heartbeat(&test_config(), &mut store);
+        drop(claim);
+        let after = build_heartbeat(&test_config(), &mut store);
+        std::fs::rename(&swapping, &dat).unwrap();
+        assert_eq!(
+            during.volumes.len(),
+            1,
+            "a compacting volume was dropped from the report"
+        );
+        assert!(
+            after.volumes.is_empty(),
+            "a volume whose .dat is missing was reported"
         );
     }
 

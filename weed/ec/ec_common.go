@@ -358,7 +358,7 @@ func CountShards(ecShardInfos []*master_pb.VolumeEcShardInformationMessage) (cou
 }
 
 func CountFreeShardSlots(dn *master_pb.DataNodeInfo, diskType types.DiskType) (count int) {
-	if dn.DiskInfos == nil {
+	if dn.DiskInfos == nil || dn.GetMaintenance() {
 		return 0
 	}
 	diskInfo := dn.DiskInfos[string(diskType)]
@@ -488,11 +488,10 @@ var ErrFullTeardownNotAcked = erasure_coding.ErrFullTeardownNotAcked
 
 // PingVolumeServer probes node liveness with an empty-target Ping, which is never
 // maintenance-gated, and returns the raw Ping error (nil on success). It lets the
-// orphan sweep disambiguate a delete codes.Unavailable: a Rust volume server in
-// maintenance mode fails the maintenance-gated delete with Unavailable yet answers
-// Ping, whereas a genuinely-down node fails Ping with a transport Unavailable too.
-// A Go server returns Unknown for maintenance, which IsNodeUnreachable already
-// treats as fatal. The caller classifies the result with ClassifyNodeLiveness:
+// orphan sweep disambiguate a delete codes.Unavailable: a server that refuses the
+// delete with Unavailable yet answers Ping is up, whereas a genuinely-down node
+// fails Ping with a transport Unavailable too. A server in maintenance mode
+// returns Unknown, which IsNodeUnreachable already treats as fatal. The caller classifies the result with ClassifyNodeLiveness:
 // only a Ping that itself transport-failed (codes.Unavailable) confirms the node
 // is down; a nil error (reachable) or any other Ping error (inconclusive — e.g. a
 // pre-Ping server returning Unimplemented, which means the node is up) is fatal.
@@ -521,8 +520,8 @@ func IsNodeUnreachable(err error) bool {
 type NodeLiveness int
 
 const (
-	// NodeUp: Ping succeeded — the node is reachable (e.g. a Rust volume server
-	// in maintenance mode that fails the delete but answers Ping).
+	// NodeUp: Ping succeeded — the node is reachable (e.g. a server that refuses
+	// the delete but answers Ping).
 	NodeUp NodeLiveness = iota
 	// NodeDown: Ping itself transport-failed with codes.Unavailable — the node is
 	// confirmed unreachable. The only state the orphan sweep may skip.
@@ -1175,7 +1174,7 @@ func toBalancerTopology(ecNodes []*EcNode, collections []string, diskType types.
 	for _, en := range ecNodes {
 		rackKey := string(en.DC) + ":" + string(en.Rack)
 		node := topo.AddNode(en.Info.Id, string(en.DC), rackKey, en.FreeEcSlot)
-		if noReceiveTargets[en.Info.Id] {
+		if noReceiveTargets[en.Info.Id] || en.Info.GetMaintenance() {
 			node.SetNoReceive()
 		}
 		// Group by physical machine (host) so shards spread across machines, not just
@@ -1464,10 +1463,63 @@ func (ecb *ecBalancer) applyShardMoveRPC(src, dst *EcNode, collection string, vi
 // separates generations living on different disks; same-disk mixing is prevented
 // upstream by the pre-encode artifact wipe and the cross-run read guard.
 func CountExistingEcShardsForVolume(topologyInfo *master_pb.TopologyInfo, volumeID uint32, collection string) int {
-	if topologyInfo == nil {
-		return 0
+	key := EcVolumeKey{VolumeId: volumeID, Collection: collection}
+	return CountExistingEcShardsForVolumes(topologyInfo, map[EcVolumeKey]struct{}{key: {}})[key]
+}
+
+// EcVolumeKey names an EC volume by id and collection.
+type EcVolumeKey struct {
+	VolumeId   uint32
+	Collection string
+}
+
+// CountExistingEcShardsForVolumes is CountExistingEcShardsForVolume for many
+// volumes in one topology walk.
+func CountExistingEcShardsForVolumes(topologyInfo *master_pb.TopologyInfo, volumes map[EcVolumeKey]struct{}) map[EcVolumeKey]int {
+	counts := make(map[EcVolumeKey]int, len(volumes))
+	for key, generations := range ecShardGenerations(topologyInfo, volumes) {
+		for _, gen := range generations {
+			if c := gen.bits.Count(); c > counts[key] {
+				counts[key] = c
+			}
+		}
 	}
-	perGeneration := make(map[int64]erasure_coding.ShardBits)
+	return counts
+}
+
+// LargestEcGenerationHolders returns the addresses of the nodes holding shards
+// of the generation CountExistingEcShardsForVolume counts, or nil when no
+// generation is strictly largest and so none can be named the EC volume.
+func LargestEcGenerationHolders(topologyInfo *master_pb.TopologyInfo, volumeID uint32, collection string) []pb.ServerAddress {
+	key := EcVolumeKey{VolumeId: volumeID, Collection: collection}
+	var largest *ecShardGeneration
+	tied := false
+	for _, gen := range ecShardGenerations(topologyInfo, map[EcVolumeKey]struct{}{key: {}})[key] {
+		switch {
+		case largest == nil || gen.bits.Count() > largest.bits.Count():
+			largest, tied = gen, false
+		case gen.bits.Count() == largest.bits.Count():
+			tied = true
+		}
+	}
+	if largest == nil || tied {
+		return nil
+	}
+	return largest.holders
+}
+
+type ecShardGeneration struct {
+	bits    erasure_coding.ShardBits
+	holders []pb.ServerAddress
+}
+
+// ecShardGenerations groups the shards of the given volumes in the topology
+// by encode generation, recording each generation's shard bits and holders.
+func ecShardGenerations(topologyInfo *master_pb.TopologyInfo, volumes map[EcVolumeKey]struct{}) map[EcVolumeKey]map[int64]*ecShardGeneration {
+	if topologyInfo == nil || len(volumes) == 0 {
+		return nil
+	}
+	found := make(map[EcVolumeKey]map[int64]*ecShardGeneration)
 	for _, dc := range topologyInfo.DataCenterInfos {
 		for _, rack := range dc.RackInfos {
 			for _, node := range rack.DataNodeInfos {
@@ -1479,22 +1531,31 @@ func CountExistingEcShardsForVolume(topologyInfo *master_pb.TopologyInfo, volume
 						if ecShardInfo == nil {
 							continue
 						}
-						if ecShardInfo.Id != volumeID || ecShardInfo.Collection != collection {
+						key := EcVolumeKey{VolumeId: ecShardInfo.Id, Collection: ecShardInfo.Collection}
+						if _, want := volumes[key]; !want {
 							continue
 						}
-						perGeneration[ecShardInfo.EncodeTsNs] |= erasure_coding.ShardBits(ecShardInfo.EcIndexBits)
+						perGeneration := found[key]
+						if perGeneration == nil {
+							perGeneration = make(map[int64]*ecShardGeneration)
+							found[key] = perGeneration
+						}
+						gen := perGeneration[ecShardInfo.EncodeTsNs]
+						if gen == nil {
+							gen = &ecShardGeneration{}
+							perGeneration[ecShardInfo.EncodeTsNs] = gen
+						}
+						bits := erasure_coding.ShardBits(ecShardInfo.EcIndexBits)
+						gen.bits |= bits
+						if holder := pb.NewServerAddressFromDataNode(node); bits.Count() > 0 && !slices.Contains(gen.holders, holder) {
+							gen.holders = append(gen.holders, holder)
+						}
 					}
 				}
 			}
 		}
 	}
-	best := 0
-	for _, bits := range perGeneration {
-		if c := bits.Count(); c > best {
-			best = c
-		}
-	}
-	return best
+	return found
 }
 
 // ParseVolumeIdsFlag parses a comma-separated -volumeIds flag value, dropping

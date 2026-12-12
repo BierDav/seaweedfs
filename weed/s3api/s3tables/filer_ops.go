@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"strings"
@@ -23,10 +24,12 @@ import (
 )
 
 var (
-	ErrAttributeNotFound = errors.New("attribute not found")
-	ErrConcurrentUpdate  = errors.New("attribute changed concurrently")
-	ErrNameTaken         = errors.New("catalog name is taken")
-	ErrLocationInUse     = errors.New("location is in use by another table or view")
+	ErrAttributeNotFound   = errors.New("attribute not found")
+	ErrConcurrentUpdate    = errors.New("attribute changed concurrently")
+	ErrNameTaken           = errors.New("catalog name is taken")
+	ErrLocationInUse       = errors.New("location is in use by another table or view")
+	ErrClientTableLocation = errors.New("a new table's or view's location is assigned by the catalog; to use existing files, register their metadata")
+	ErrLocationMove        = errors.New("a table's or view's location cannot be changed; commits write under the location it has")
 	// ErrPublishedRecordChanged is the ErrConcurrentUpdate a create returns
 	// when the record it wrote was already visible, and another caller changed
 	// it — updated it, or renamed it away — before the create could back it
@@ -206,6 +209,12 @@ func (h *S3TablesHandler) removeExtendedAttributes(ctx context.Context, client f
 		}
 		return nil
 	})
+}
+
+// catalogRecordKeys are the attributes that make a directory a catalog record.
+var catalogRecordKeys = []string{
+	ExtendedKeyMetadata, ExtendedKeyMetadataVersion, ExtendedKeyPolicy, ExtendedKeyTags, ExtendedKeyEntryType,
+	ExtendedKeyMaintenance, ExtendedKeyMaintenanceStatus, ExtendedKeyDeleting, ExtendedKeyMoving,
 }
 
 // removeExtendedAttributesIf drops the given attributes only while they still
@@ -408,24 +417,20 @@ func snapshotExtended(extended map[string][]byte, keys ...string) map[string][]b
 
 // getExtendedAttribute gets an extended attribute from an entry
 func (h *S3TablesHandler) getExtendedAttribute(ctx context.Context, client filer_pb.SeaweedFilerClient, path, key string) ([]byte, error) {
-	dir, name := splitPath(path)
-	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-		Directory: dir,
-		Name:      name,
-	})
+	entry, err := h.lookupEntry(ctx, client, path)
 	if err != nil {
 		return nil, err
 	}
+	return extendedAttr(entry, key)
+}
 
-	if resp.Entry.Extended == nil {
-		return nil, fmt.Errorf("%w: %s", ErrAttributeNotFound, key)
-	}
-
-	data, ok := resp.Entry.Extended[key]
+// extendedAttr is getExtendedAttribute on an entry already looked up, so a
+// caller needing several attributes of one entry reads it once.
+func extendedAttr(entry *filer_pb.Entry, key string) ([]byte, error) {
+	data, ok := entry.Extended[key]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrAttributeNotFound, key)
 	}
-
 	return data, nil
 }
 
@@ -474,14 +479,15 @@ func (h *S3TablesHandler) loadNamespaceMetadata(ctx context.Context, filerClient
 	return &metadata, nil
 }
 
-// readTableMetadataAttr returns the table-metadata xattr at tablePath. A
-// directory without it is not a table, so its absence reads as a missing entry.
+// readTableMetadataAttr returns the table-metadata xattr at tablePath. A view,
+// an unfinished record, or a directory without it is not a table, so each reads
+// as a missing entry.
 func (h *S3TablesHandler) readTableMetadataAttr(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath string) ([]byte, error) {
-	data, err := h.getExtendedAttribute(ctx, client, tablePath, ExtendedKeyMetadata)
-	if errors.Is(err, ErrAttributeNotFound) {
-		return nil, fmt.Errorf("%w: %s", filer_pb.ErrNotFound, tablePath)
+	entry, err := h.lookupEntry(ctx, client, tablePath)
+	if err != nil {
+		return nil, err
 	}
-	return data, err
+	return tableMetadata(entry)
 }
 
 // lookupEntry returns the filer entry at the given path.
@@ -772,7 +778,7 @@ func (h *S3TablesHandler) mutateCatalogRecord(
 // settings into a conflict.
 func requireTableCreatedAt(extended map[string][]byte, path string, createdAt time.Time) error {
 	var current tableMetadataInternal
-	if json.Unmarshal(extended[ExtendedKeyMetadata], &current) != nil || !current.CreatedAt.Equal(createdAt) {
+	if EntryType(extended) == EntryTypeView || json.Unmarshal(extended[ExtendedKeyMetadata], &current) != nil || !current.CreatedAt.Equal(createdAt) {
 		return fmt.Errorf("%w: %s holds another table", ErrConcurrentUpdate, path)
 	}
 	return nil
@@ -899,17 +905,51 @@ func (w *markRemovalWrites) UpdateEntry(ctx context.Context, in *filer_pb.Update
 	return resp, err
 }
 
-// dirListPageSize is how many entries dirHoldsFiles reads per ListEntries call.
+// dirListPageSize is how many entries DirHoldsFiles reads per ListEntries call.
 const dirListPageSize = 1024
 
-// dirHoldsFiles reports whether any file sits under dirPath, at any depth. It
-// walks breadth-first, pages through each directory, and stops at the first
-// file it sees. Returning at that file abandons the page being read, so the
-// listings run on a context of their own that ends with the call: otherwise
-// the filer keeps producing that page until the whole request is over.
-func (h *S3TablesHandler) dirHoldsFiles(ctx context.Context, client filer_pb.SeaweedFilerClient, dirPath string) (bool, error) {
+// anyFileTime is a DirHoldsFiles cutoff past every file time.
+var anyFileTime = time.Unix(1<<62, 0)
+
+// ViewHoldsFiles reports whether dirPath holds a file a view created at
+// createdAt did not write: any file but its metadata, which it writes only
+// after its record, and any metadata file from an earlier second.
+func ViewHoldsFiles(ctx context.Context, client filer_pb.SeaweedFilerClient, dirPath string, createdAt time.Time) (bool, error) {
+	if holds, err := DirHoldsFiles(ctx, client, dirPath, anyFileTime); holds || err != nil {
+		return holds, err
+	}
+	return DirHoldsFiles(ctx, client, path.Join(dirPath, "metadata"), createdAt)
+}
+
+// DirHoldsFiles reports whether any file sits under dirPath, at any depth, or
+// an S3 object is stored on dirPath or a directory under it. A non-zero before
+// counts only those created in an earlier second (file times have second
+// granularity, and a writer's first file can share the record's second), other
+// than Iceberg metadata files in dirPath/metadata, which a create stages ahead
+// of its record. It walks breadth-first, pages through
+// each directory, and stops at the first file it sees. Returning at that file
+// abandons the page being read, so the listings run on a context of their own
+// that ends with the call: otherwise the filer keeps producing that page until
+// the whole request is over.
+func DirHoldsFiles(ctx context.Context, client filer_pb.SeaweedFilerClient, dirPath string, before time.Time) (bool, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	counts := func(dir string, entry *filer_pb.Entry) bool {
+		if entry.IsDirectory && !entry.IsDirectoryKeyObject() {
+			return false
+		}
+		return before.IsZero() || (entry.GetAttributes().GetCrtime() < before.Unix() &&
+			!(dir == path.Join(dirPath, "metadata") && strings.HasSuffix(entry.Name, ".metadata.json")))
+	}
+	parent, name := path.Split(dirPath)
+	if resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: strings.TrimSuffix(parent, "/"), Name: name}); err == nil {
+		if counts(parent, resp.Entry) {
+			return true, nil
+		}
+	} else if !errors.Is(err, filer_pb.ErrNotFound) {
+		return false, err
+	}
 
 	pending := []string{dirPath}
 	for len(pending) > 0 {
@@ -946,10 +986,12 @@ func (h *S3TablesHandler) dirHoldsFiles(ctx context.Context, client filer_pb.Sea
 				}
 				received = true
 				lastFileName = entry.Entry.Name
-				if !entry.Entry.IsDirectory {
+				if counts(dir, entry.Entry) {
 					return true, nil
 				}
-				pending = append(pending, path.Join(dir, entry.Entry.Name))
+				if entry.Entry.IsDirectory {
+					pending = append(pending, path.Join(dir, entry.Entry.Name))
+				}
 			}
 			if !received {
 				break
@@ -1032,7 +1074,8 @@ func (m *tableMetadataInternal) root(bucketName, recordPath string) string {
 // CatalogRecordRoots maps every table and view record of the bucket, in any
 // namespace, to the directories it keeps its files under: the one its metadata
 // gives it and, while an update moves it, the one it moves to. A renamed record
-// keeps the directory of its old name.
+// keeps the directory of its old name. A live stage-create counts under its
+// marker, holding its location and the path of the record it would commit to.
 func CatalogRecordRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string) (map[string][]string, error) {
 	var namespaces []string
 	if err := eachDirEntry(ctx, client, GetTableBucketPath(bucketName), func(entry *filer_pb.Entry) bool {
@@ -1047,28 +1090,100 @@ func CatalogRecordRoots(ctx context.Context, client filer_pb.SeaweedFilerClient,
 	for _, namespace := range namespaces {
 		namespacePath := GetNamespacePath(bucketName, namespace)
 		if err := eachDirEntry(ctx, client, namespacePath, func(entry *filer_pb.Entry) bool {
-			if _, ok := entry.Extended[ExtendedKeyMetadata]; !ok || !entry.IsDirectory {
-				return true
-			}
-			recordPath := path.Join(namespacePath, entry.Name)
-			for _, key := range []string{ExtendedKeyMetadata, ExtendedKeyMoving} {
-				data, ok := entry.Extended[key]
-				if !ok {
-					continue
-				}
-				var record struct {
-					MetadataLocation  string `json:"metadataLocation"`
-					WarehouseLocation string `json:"warehouseLocation"`
-				}
-				_ = json.Unmarshal(data, &record)
-				roots[recordPath] = append(roots[recordPath], CatalogRecordRoot(bucketName, recordPath, record.MetadataLocation, record.WarehouseLocation))
-			}
+			AppendCatalogRecordRoots(roots, bucketName, namespacePath, entry)
 			return true
 		}); err != nil {
 			return nil, err
 		}
 	}
+	if err := AddStagedRoots(ctx, client, bucketName, roots); err != nil {
+		return nil, err
+	}
 	return roots, nil
+}
+
+// AppendCatalogRecordRoots adds the roots of entry, listed under namespacePath,
+// to roots if it is a catalog record: the one its metadata gives it and, while
+// an update moves it, the one it moves to.
+func AppendCatalogRecordRoots(roots map[string][]string, bucketName, namespacePath string, entry *filer_pb.Entry) {
+	if _, ok := entry.Extended[ExtendedKeyMetadata]; !ok || !entry.IsDirectory {
+		return
+	}
+	recordPath := path.Join(namespacePath, entry.Name)
+	for _, key := range []string{ExtendedKeyMetadata, ExtendedKeyMoving} {
+		data, ok := entry.Extended[key]
+		if !ok {
+			continue
+		}
+		var record struct {
+			MetadataLocation  string `json:"metadataLocation"`
+			WarehouseLocation string `json:"warehouseLocation"`
+		}
+		_ = json.Unmarshal(data, &record)
+		roots[recordPath] = append(roots[recordPath], CatalogRecordRoot(bucketName, recordPath, record.MetadataLocation, record.WarehouseLocation))
+	}
+}
+
+// AddStagedRoots adds every live Iceberg stage-create to roots, under its
+// marker: its location and the record its commit would write.
+func AddStagedRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string, roots map[string][]string) error {
+	stagedDir := path.Join(GetTableBucketPath(bucketName), StagedTablesDirName)
+	var namespaceKeys []string
+	if err := eachDirEntry(ctx, client, stagedDir, func(entry *filer_pb.Entry) bool {
+		if entry.IsDirectory {
+			namespaceKeys = append(namespaceKeys, entry.Name)
+		}
+		return true
+	}); err != nil {
+		return err
+	}
+	bucketPath := GetTableBucketPath(bucketName) + "/"
+	now := time.Now().UTC()
+	for _, key := range namespaceKeys {
+		decoded, err := url.PathUnescape(key)
+		if err != nil {
+			continue
+		}
+		var parts []string
+		for _, part := range strings.Split(decoded, "\x1F") {
+			if part != "" {
+				parts = append(parts, part)
+			}
+		}
+		namespace := strings.Join(parts, ".")
+		var tableNames []string
+		if err := eachDirEntry(ctx, client, path.Join(stagedDir, key), func(entry *filer_pb.Entry) bool {
+			if entry.IsDirectory {
+				tableNames = append(tableNames, entry.Name)
+			}
+			return true
+		}); err != nil {
+			return err
+		}
+		for _, tableName := range tableNames {
+			recordPath := GetTablePath(bucketName, namespace, tableName)
+			markerDir := path.Join(stagedDir, key, tableName)
+			if err := eachDirEntry(ctx, client, markerDir, func(entry *filer_pb.Entry) bool {
+				var marker struct {
+					Location  string `json:"location"`
+					ExpiresAt string `json:"expires_at"`
+				}
+				if entry.IsDirectory || json.Unmarshal(entry.Content, &marker) != nil {
+					return true
+				}
+				if expiresAt, err := time.Parse(time.RFC3339Nano, marker.ExpiresAt); err != nil || !expiresAt.After(now) {
+					return true
+				}
+				if root := warehouseDir(marker.Location); strings.HasPrefix(root, bucketPath) {
+					roots[path.Join(markerDir, entry.Name)] = []string{root, recordPath}
+				}
+				return true
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // PathsOverlap reports whether a and b are the same path or one holds the other.
@@ -1119,6 +1234,20 @@ func checkLocationUnclaimed(ctx context.Context, client filer_pb.SeaweedFilerCli
 	roots, err := CatalogRecordRoots(ctx, client, bucketName)
 	if err != nil {
 		return err
+	}
+	stagedDir := path.Join(GetTableBucketPath(bucketName), StagedTablesDirName) + "/"
+	_, staged := ctx.Value(tableStagedAtKey{}).(time.Time)
+	for key, held := range roots {
+		if !strings.HasPrefix(key, stagedDir) || len(held) != 2 || held[1] != recordPath {
+			continue
+		}
+		if staged && held[0] == root {
+			// A staged create's commit takes the location its own stage holds.
+			delete(roots, key)
+		} else {
+			// Another stage of this record holds only its location against it.
+			roots[key] = held[:1]
+		}
 	}
 	if RootClaimed(roots, recordPath, root) {
 		return ErrLocationInUse
@@ -1418,4 +1547,17 @@ func (h *S3TablesHandler) entryExists(ctx context.Context, client filer_pb.Seawe
 		Name:      name,
 	})
 	return err == nil
+}
+
+type catalogAssignedLocationKey struct{}
+
+// WithCatalogAssignedLocation marks an in-process catalog call whose location
+// the catalog assigned or checked; client CreateTable/CreateView may not name one.
+func WithCatalogAssignedLocation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, catalogAssignedLocationKey{}, true)
+}
+
+func catalogAssignedLocation(ctx context.Context) bool {
+	v, _ := ctx.Value(catalogAssignedLocationKey{}).(bool)
+	return v
 }

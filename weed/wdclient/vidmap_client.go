@@ -269,7 +269,7 @@ func (vc *vidMapClient) LookupVolumeIdsWithFallback(ctx context.Context, volumeI
 				// with them would make a gRPC handler drop its response.
 				return batchResult, nil
 			}
-			return batchResult, fmt.Errorf("provider lookup failed: %w", err)
+			return batchResult, fmt.Errorf("provider lookup failed: %w: %w", pb.ErrLookupUnanswered, err)
 		}
 		for _, vidString := range stillNeedLookup {
 			// The provider answered, so its answer replaces what was set

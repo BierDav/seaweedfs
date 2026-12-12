@@ -31,6 +31,10 @@ type MemFiler struct {
 	mu      sync.RWMutex
 	entries map[string]map[string]*filer_pb.Entry // dir -> name -> entry
 	Client  filer_pb.SeaweedFilerClient
+	// Address is where Client dials, for callers that dial the filer themselves.
+	Address string
+	// VolumeURL is the volume server LookupVolume answers every volume with.
+	VolumeURL string
 	// BeforeUpdate runs once, at the start of the next UpdateEntry, so a test
 	// can land a competing write in a handler's read-to-write window.
 	BeforeUpdate func()
@@ -241,6 +245,14 @@ func (f *MemFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryReque
 
 // GetFilerConfiguration answers with the defaults, so operations that resolve
 // the buckets directory before touching an entry work against this filer.
+func (f *MemFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	resp := &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{}}
+	for _, vid := range req.VolumeIds {
+		resp.LocationsMap[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: f.VolumeURL}}}
+	}
+	return resp, nil
+}
+
 func (f *MemFiler) GetFilerConfiguration(_ context.Context, _ *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
 	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: s3_constants.DefaultBucketsPath}, nil
 }
@@ -250,7 +262,7 @@ func (f *MemFiler) Ping(_ context.Context, _ *filer_pb.PingRequest) (*filer_pb.P
 	return &filer_pb.PingResponse{StartTimeNs: now, RemoteTimeNs: now, StopTimeNs: now}, nil
 }
 
-func Start(t *testing.T) *MemFiler {
+func Start(t testing.TB) *MemFiler {
 	t.Helper()
 	fs := newMemFiler()
 
@@ -271,6 +283,7 @@ func Start(t *testing.T) *MemFiler {
 	t.Cleanup(func() { _ = conn.Close() })
 
 	fs.Client = filer_pb.NewSeaweedFilerClient(conn)
+	fs.Address = listener.Addr().String()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		pingCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)

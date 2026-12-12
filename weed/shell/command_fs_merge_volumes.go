@@ -338,7 +338,7 @@ func (c *commandFsMergeVolumes) recordPlanSources(ctx context.Context, lookupFn 
 	if len(manifests) == 0 {
 		return found, nil
 	}
-	dataChunks, manifestChunks, err := filer.ResolveChunkManifest(ctx, lookupFn, manifests, 0, math.MaxInt64, nil)
+	dataChunks, manifestChunks, err := filer.ResolveChunkManifest(ctx, lookupFn, manifests, 0, math.MaxInt64, nil, false)
 	for _, chunk := range slices.Concat(dataChunks, manifestChunks) {
 		if !slices.Contains(manifests, chunk) {
 			record(chunk)
@@ -455,7 +455,7 @@ func unreferencedTargets(ctx context.Context, client filer_pb.SeaweedFilerClient
 		return nil
 	}
 	chunks := resp.Entry.GetChunks()
-	dataChunks, manifestChunks, err := filer.ResolveChunkManifest(ctx, lookupFn, chunks, 0, math.MaxInt64, nil)
+	dataChunks, manifestChunks, err := filer.ResolveChunkManifest(ctx, lookupFn, chunks, 0, math.MaxInt64, nil, false)
 	if err != nil {
 		return nil
 	}
@@ -1056,18 +1056,9 @@ func (c *commandFsMergeVolumes) uploadManifestChunk(
 
 	uploadUrl := fmt.Sprintf("http://%s/%s", commandEnv.AdjustedUrl(assignResp.Location), assignResp.FileId)
 
-	jwt := security.EncodedJwt(assignResp.Auth)
-	if jwt == "" {
-		v := util.GetViper()
-		if signingKey := v.GetString("jwt.signing.key"); signingKey != "" {
-			expiresAfterSec := v.GetInt("jwt.signing.expires_after_seconds")
-			jwt = security.GenJwtForVolumeServer(security.SigningKey(signingKey), expiresAfterSec, assignResp.FileId)
-		}
-	}
-
 	uploadResult, err := uploader.UploadData(ctx, data, &operation.UploadOption{
 		UploadUrl: uploadUrl,
-		Jwt:       jwt,
+		Jwt:       volumeWriteJwt(assignResp.Auth, assignResp.FileId),
 	})
 	if err == nil && uploadResult.Error != "" {
 		err = fmt.Errorf("upload: %s", uploadResult.Error)

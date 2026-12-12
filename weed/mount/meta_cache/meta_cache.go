@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"math"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -23,17 +25,29 @@ import (
 // need to have logic similar to FilerStoreWrapper
 // e.g. fill fileId field for chunks
 
+// metaBatchStore takes the batched writes of a directory build: the inserts of
+// the listing and the wipe before them. It is the leveldb store; tests stand
+// in for it to fill the cache disk.
+type metaBatchStore interface {
+	BatchInsertEntries(ctx context.Context, entries []*filer.Entry) error
+	BatchDeleteEntries(ctx context.Context, paths []util.FullPath) error
+}
+
 type MetaCache struct {
 	root         util.FullPath
 	localStore   filer.VirtualFilerStore
 	leveldbStore *leveldb.LevelDBStore // direct reference for batch operations
+	batchStore   metaBatchStore
 	sync.RWMutex
 	uidGidMapper         *UidGidMapper
 	markCachedFn         func(fullpath util.FullPath)
 	isCachedFn           func(fullpath util.FullPath) bool
 	invalidateFunc       func(EntryInvalidation)
 	onDirectoryUpdate    func(dir util.FullPath)
+	subscriptionEpoch    atomic.Int32            // first client epoch of the subscription, 0 for 1; see SetSubscriptionEpoch
+	subscribedTsNs       atomic.Int64            // log position of the last subscribed event handled; see SubscribedTsNs
 	pinnedChildFn        func(*filer.Entry) bool // a child a rebuild must not drop (local-only, not yet on the filer); nil disables
+	dropListingFn        func(dir util.FullPath) // drops a directory's cached listing; see dropListingsOf. nil disables
 	visitGroup           singleflight.Group      // deduplicates concurrent EnsureVisited calls for the same path
 	applyCh              chan metadataApplyRequest
 	applyDone            chan struct{}
@@ -47,6 +61,11 @@ type MetaCache struct {
 	// Their listings read through to the filer, and a later visit fails fast
 	// instead of streaming to the limit again to rediscover them.
 	oversizedDirs map[util.FullPath]struct{}
+
+	// storeRefusedUntil is when, in unix nanoseconds, builds are tried again
+	// after the store refused one: until then directories read through. Zero
+	// when no build was refused.
+	storeRefusedUntil atomic.Int64
 
 	// rebuildWipeInserts holds the children inserted into each directory
 	// while its rebuild wipe runs; the wipe keeps them.
@@ -70,7 +89,10 @@ type MetaCache struct {
 	invalidateWorker *util.AsyncBatchWorker[EntryInvalidation]
 }
 
-var errMetaCacheClosed = errors.New("metadata cache is shut down")
+// ErrClosed reports that the metadata cache is shut down, so no event can be
+// applied to it any more. Consumers distinguish it from a storage failure:
+// retrying an event against a closed cache cannot succeed.
+var ErrClosed = errors.New("metadata cache is shut down")
 
 type MetadataResponseApplyOptions struct {
 	NotifyDirectories bool
@@ -92,6 +114,9 @@ type directoryBuildState struct {
 	// removals the rebuild wipe declined as being of another file than the
 	// one cached; the replay checks them again against what it finds
 	declinedRemovals map[*filer_pb.SubscribeMetadataResponse]struct{}
+	// discarded is set when the listing can no longer be trusted, for example
+	// after the mount's filer grant narrowed: the build must not publish it
+	discarded bool
 }
 
 const recentEventDedupWindow = 4096
@@ -104,6 +129,7 @@ const (
 	metadataCompleteBuild
 	metadataAbortBuild
 	metadataPurgeDir
+	metadataDiscardBuilds
 	metadataSectionRefresh
 	metadataShutdown
 )
@@ -128,6 +154,7 @@ func NewMetaCache(dbFolder string, uidGidMapper *UidGidMapper, root util.FullPat
 		root:                 root,
 		localStore:           virtualStore,
 		leveldbStore:         leveldbStore,
+		batchStore:           leveldbStore,
 		markCachedFn:         markCachedFn,
 		isCachedFn:           isCachedFn,
 		uidGidMapper:         uidGidMapper,
@@ -196,7 +223,7 @@ func (mc *MetaCache) doInsertEntry(ctx context.Context, entry *filer.Entry, vers
 // This is more efficient than inserting entries one by one.
 
 func (mc *MetaCache) doBatchInsertEntries(ctx context.Context, entries []*filer.Entry) error {
-	return mc.leveldbStore.BatchInsertEntries(ctx, entries)
+	return mc.batchStore.BatchInsertEntries(ctx, entries)
 }
 
 func (mc *MetaCache) AtomicUpdateEntryFromFiler(ctx context.Context, oldPath util.FullPath, newEntry *filer.Entry) error {
@@ -369,19 +396,43 @@ func (mc *MetaCache) PurgeDirectoryChildren(dirPath util.FullPath, resetFn func(
 	})
 }
 
+// ErrDirectoryBuildDiscarded ends a directory build that DiscardDirectoryBuilds
+// marked: the build publishes nothing, and its caller wipes what it inserted and
+// lists the directory again.
+var ErrDirectoryBuildDiscarded = errors.New("directory build discarded")
+
+// DiscardDirectoryBuilds asynchronously makes every directory build in flight
+// end without publishing, then runs resetFn, so a listing read before a
+// distrust is never cached after it: a build that completed earlier is reset
+// by resetFn, and one still running is discarded. Both happen in the apply
+// loop, serialized with completeDirectoryBuildNow's markCachedFn. A build that
+// begins later is unaffected.
+func (mc *MetaCache) DiscardDirectoryBuilds(resetFn func()) {
+	_ = mc.enqueueApplyRequest(metadataApplyRequest{
+		ctx:     context.Background(),
+		kind:    metadataDiscardBuilds,
+		resetFn: resetFn,
+		done:    make(chan error, 1),
+	})
+}
+
 // UpdateEntry stores a local write against the entry. versionTsNs is the
 // filer log position the write restates — a section refresh listed before it
 // must not roll the content back — or zero when no position describes it,
-// which marks the content unversioned.
+// which marks the content unversioned. When the store refuses the write, the
+// listing of the entry's directory is dropped (see dropListingOfRefusedUpdate).
 func (mc *MetaCache) UpdateEntry(ctx context.Context, entry *filer.Entry, versionTsNs int64) error {
 	mc.Lock()
-	defer mc.Unlock()
-	if err := mc.localStore.UpdateEntry(ctx, entry); err != nil {
-		return err
+	err := mc.localStore.UpdateEntry(ctx, entry)
+	if err == nil {
+		mc.setEntryVersionLocked(ctx, entry.FullPath, versionTsNs)
+		mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
 	}
-	mc.setEntryVersionLocked(ctx, entry.FullPath, versionTsNs)
-	mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
-	return nil
+	mc.Unlock()
+	if err != nil {
+		mc.dropListingOfRefusedUpdate(entry.FullPath)
+	}
+	return err
 }
 
 // UpdateEntryChecked is UpdateEntry gated under the cache lock: when the
@@ -390,17 +441,33 @@ func (mc *MetaCache) UpdateEntry(ctx context.Context, entry *filer.Entry, versio
 // write is skipped instead of restoring old contents or a removed name.
 func (mc *MetaCache) UpdateEntryChecked(ctx context.Context, entry *filer.Entry, versionTsNs int64) error {
 	mc.Lock()
-	defer mc.Unlock()
 	if mc.entryVersionBlocksLocked(ctx, entry.FullPath, versionTsNs, false) ||
 		mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) > versionTsNs {
+		mc.Unlock()
 		return nil
 	}
-	if err := mc.localStore.UpdateEntry(ctx, entry); err != nil {
-		return err
+	err := mc.localStore.UpdateEntry(ctx, entry)
+	if err == nil {
+		mc.setEntryVersionLocked(ctx, entry.FullPath, versionTsNs)
+		mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
 	}
-	mc.setEntryVersionLocked(ctx, entry.FullPath, versionTsNs)
-	mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
-	return nil
+	mc.Unlock()
+	if err != nil {
+		mc.dropListingOfRefusedUpdate(entry.FullPath)
+	}
+	return err
+}
+
+// dropListingOfRefusedUpdate answers an update the local store could not
+// take, as when the cache disk is full: the store still holds the entry as it
+// was, so the listing of its directory is dropped and read from the filer
+// again, as dropListingsOf does for an event. It runs after the cache lock is
+// released, like dropListingsOf.
+func (mc *MetaCache) dropListingOfRefusedUpdate(path util.FullPath) {
+	if mc.dropListingFn != nil {
+		dir, _ := path.DirAndName()
+		mc.dropListingFn(util.FullPath(dir))
+	}
 }
 
 // TouchDirMtimeCtime updates the mtime and ctime of a directory entry
@@ -445,7 +512,7 @@ func (mc *MetaCache) FindEntry(ctx context.Context, fp util.FullPath) (entry *fi
 	if unversioned {
 		return entry, 0, nil
 	}
-	return entry, mc.entryVersionFloorLocked(fp, recordTsNs), nil
+	return entry, mc.entryVersionFloorLocked(fp, max(recordTsNs, entry.CommitTsNs)), nil
 }
 
 // entryVersionKeyPrefix namespaces per-entry version records apart from entry
@@ -619,8 +686,14 @@ func (mc *MetaCache) entryVersionBlocksLocked(ctx context.Context, fp util.FullP
 		// event can correct it.
 		return false
 	}
-	if !tombstone && !mc.entryExistsLocked(ctx, fp) {
+	entry, err := mc.localStore.FindEntry(ctx, fp)
+	live := err == nil && entry != nil && !isTtlExpired(entry)
+	if !tombstone && !live {
 		recordTsNs = 0
+	}
+	// A live entry reflects its own commit, even under an older listing floor.
+	if live && entry.CommitTsNs > recordTsNs {
+		recordTsNs = entry.CommitTsNs
 	}
 	floorTsNs := mc.entryVersionFloorLocked(fp, recordTsNs)
 	if removal && !tombstone {
@@ -729,6 +802,49 @@ func (mc *MetaCache) SetPinnedChildFn(fn func(*filer.Entry) bool) {
 	mc.pinnedChildFn = fn
 }
 
+// SetDropListingFn installs how a directory's cached listing is dropped, so the
+// directory is read from the filer again on its next use. See dropListingsOf.
+func (mc *MetaCache) SetDropListingFn(fn func(dir util.FullPath)) {
+	mc.dropListingFn = fn
+}
+
+// dropListingsOf answers an event the local store could not take, as when the
+// cache disk is full: the cached listings the event changes no longer match
+// the filer, so each one is dropped and read from the filer again, the way a
+// local change whose apply failed drops its directory's listing. The event's
+// kernel invalidations and directory notifications still go out, as for an
+// event the store took. It runs in the apply loop, in the step that failed, so
+// no later request is applied before the event's invalidations: a later
+// create of the same name must not be moved by this event's rename.
+func (mc *MetaCache) dropListingsOf(resp *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions) {
+	if mc.dropListingFn != nil {
+		for _, dir := range listingsChangedBy(resp) {
+			mc.dropListingFn(dir)
+		}
+	}
+	// A directory being built is not notified: its build replays the event's
+	// part for it, which applyMetadataResponseNow kept, and invalidates its
+	// entries again.
+	mc.applyMetadataSideEffectsSkippingBuildingDirs(resp, options)
+}
+
+// listingsChangedBy lists the directories whose cached listings an event
+// changes: the parents it leaves and enters, and a directory it creates, moves
+// or deletes.
+func listingsChangedBy(resp *filer_pb.SubscribeMetadataResponse) []util.FullPath {
+	dirs := collectDirectoryNotifications(resp)
+	if old := resp.GetEventNotification().GetOldEntry(); old != nil && old.IsDirectory {
+		oldPath := util.NewFullPath(resp.Directory, old.Name)
+		for _, dir := range dirs {
+			if dir == oldPath {
+				return dirs
+			}
+		}
+		dirs = append(dirs, oldPath)
+	}
+	return dirs
+}
+
 // rebuildWipeBatchSize caps how many cached children one locked step of a
 // rebuild's wipe visits. Every metadata read in the mount takes mc's read lock,
 // and a pending writer blocks new readers, so a wipe that held the write lock
@@ -803,7 +919,7 @@ func (mc *MetaCache) deleteFolderChildrenBatch(ctx context.Context, dirPath util
 	if err != nil {
 		return "", err
 	}
-	if err := mc.leveldbStore.BatchDeleteEntries(ctx, doomed); err != nil {
+	if err := mc.batchStore.BatchDeleteEntries(ctx, doomed); err != nil {
 		return "", err
 	}
 	if visited < rebuildWipeBatchSize {
@@ -833,6 +949,35 @@ func (mc *MetaCache) ListDirectoryEntries(ctx context.Context, dirPath util.Full
 		mc.mapIdFromFilerToLocal(entry)
 		return eachEntryFunc(entry)
 	})
+}
+
+// LocalOnlyChildren returns, in name order, the children of dirPath that the
+// local store holds and a rebuild keeps (see SetPinnedChildFn): files this
+// mount created that are not on the filer yet. It covers the names after
+// startFileName and, unless stopFileName is empty, up to it. A listing read
+// through from the filer leaves them out; whether the directory is cached does
+// not matter.
+func (mc *MetaCache) LocalOnlyChildren(ctx context.Context, dirPath util.FullPath, startFileName, stopFileName string) ([]*filer.Entry, error) {
+	if mc.pinnedChildFn == nil {
+		return nil, nil
+	}
+	mc.RLock()
+	defer mc.RUnlock()
+	var children []*filer.Entry
+	_, err := mc.localStore.ListDirectoryEntries(ctx, dirPath, startFileName, false, math.MaxInt64, func(entry *filer.Entry) (bool, error) {
+		if stopFileName != "" && entry.Name() > stopFileName {
+			return false, nil
+		}
+		if entry.TtlSec > 0 && entry.Crtime.Add(time.Duration(entry.TtlSec)*time.Second).Before(time.Now()) {
+			return true, nil
+		}
+		if mc.pinnedChildFn(entry) {
+			mc.mapIdFromFilerToLocal(entry)
+			children = append(children, entry)
+		}
+		return true, nil
+	})
+	return children, err
 }
 
 func (mc *MetaCache) markOversized(dirPath util.FullPath) {
@@ -923,7 +1068,7 @@ func (mc *MetaCache) enqueueApplyRequest(req metadataApplyRequest) error {
 	mc.applyStateMu.Lock()
 	if mc.applyClosed {
 		mc.applyStateMu.Unlock()
-		return errMetaCacheClosed
+		return ErrClosed
 	}
 	// Release the mutex before the potentially-blocking channel send so that
 	// Shutdown can still acquire it to set applyClosed when the channel is full.
@@ -932,7 +1077,7 @@ func (mc *MetaCache) enqueueApplyRequest(req metadataApplyRequest) error {
 	case mc.applyCh <- req:
 		return nil
 	case <-mc.applyDone:
-		return errMetaCacheClosed
+		return ErrClosed
 	}
 }
 
@@ -955,7 +1100,7 @@ func (mc *MetaCache) drainApplyCh() {
 	for {
 		select {
 		case req := <-mc.applyCh:
-			req.done <- errMetaCacheClosed
+			req.done <- ErrClosed
 			close(req.done)
 		default:
 			return
@@ -975,6 +1120,14 @@ func (mc *MetaCache) handleApplyRequest(req metadataApplyRequest) error {
 		return mc.abortDirectoryBuildNow(req.buildPath)
 	case metadataPurgeDir:
 		return mc.purgeDirectoryChildrenNow(req.ctx, req.buildPath, req.resetFn)
+	case metadataDiscardBuilds:
+		for _, state := range mc.buildingDirs {
+			state.discarded = true
+		}
+		if req.resetFn != nil {
+			req.resetFn()
+		}
+		return nil
 	case metadataSectionRefresh:
 		return mc.applySectionRefreshNow(req.ctx, req.buildPath, req.refresh)
 	case metadataShutdown:
@@ -1004,6 +1157,33 @@ type EntryInvalidation struct {
 	// LiveHardLinkId is set on a delete that left other names holding the
 	// hard-linked file, by the count the filer kept its chunks on.
 	LiveHardLinkId []byte
+	// Inode and Crtime say which file the event is about, from the entry it
+	// carries (for a vacated path, the entry that left it): the inode number
+	// the file's creator stored and its creation time in seconds, zero where
+	// unknown. HardLink marks an entry known by its link record instead. A
+	// writer that renames tmp files into place recreates the same name every
+	// few seconds, so a delayed event can find a later file at its path.
+	Inode    uint64
+	Crtime   int64
+	HardLink bool
+}
+
+// identifiedBy fills in which file the invalidation is about from entry.
+func (inv EntryInvalidation) identifiedBy(entry *filer_pb.Entry) EntryInvalidation {
+	if attributes := entry.GetAttributes(); attributes != nil {
+		inv.Inode, inv.Crtime = attributes.Inode, attributes.Crtime
+	}
+	inv.HardLink = len(entry.GetHardLinkId()) > 0
+	return inv
+}
+
+// FileInode is the inode number of the file the event is about, or zero when
+// the event cannot tell it: no number recorded, or a hard link.
+func (inv EntryInvalidation) FileInode() uint64 {
+	if inv.HardLink {
+		return 0
+	}
+	return inv.Inode
 }
 
 type metadataResponseSideEffects struct {
@@ -1018,19 +1198,29 @@ func (mc *MetaCache) applyMetadataResponseNow(ctx context.Context, resp *filer_p
 
 	immediateEvents, bufferedEvents := mc.routeMetadataResponse(resp)
 	if len(bufferedEvents) == 0 {
-		return mc.applyMetadataResponseDirect(ctx, resp, options, false)
+		err := mc.applyMetadataResponseDirect(ctx, resp, options, false)
+		if err != nil {
+			mc.dropListingsOf(resp, options)
+		}
+		return err
 	}
 
+	var immediateErr error
 	for _, immediateEvent := range immediateEvents {
-		if err := mc.applyMetadataResponseDirect(ctx, immediateEvent, MetadataResponseApplyOptions{}, false); err != nil {
-			return err
+		if immediateErr = mc.applyMetadataResponseDirect(ctx, immediateEvent, MetadataResponseApplyOptions{}, false); immediateErr != nil {
+			break
 		}
 	}
-	// Apply side effects but skip directory notifications for dirs that are
-	// currently being built. Notifying a building dir can trigger
-	// markDirectoryReadThrough → DeleteFolderChildren, wiping entries that
-	// EnsureVisited already inserted, leaving an incomplete cache.
-	mc.applyMetadataSideEffectsSkippingBuildingDirs(resp, options)
+	if immediateErr == nil {
+		// Apply side effects but skip directory notifications for dirs that are
+		// currently being built. Notifying a building dir can trigger
+		// markDirectoryReadThrough → DeleteFolderChildren, wiping entries that
+		// EnsureVisited already inserted, leaving an incomplete cache.
+		mc.applyMetadataSideEffectsSkippingBuildingDirs(resp, options)
+	}
+	// A building directory's part is kept for its replay even when the part
+	// applied now failed: a build that published its listing without it would
+	// hide a file renamed into the directory.
 	for buildDir, events := range bufferedEvents {
 		state := mc.buildingDirs[buildDir]
 		if state == nil {
@@ -1044,7 +1234,10 @@ func (mc *MetaCache) applyMetadataResponseNow(ctx context.Context, resp *filer_p
 			state.declinedRemovals[declined] = struct{}{}
 		}
 	}
-	return nil
+	if immediateErr != nil {
+		mc.dropListingsOf(resp, options)
+	}
+	return immediateErr
 }
 
 // vacateDuringWipe takes out of the store, at once, the paths that events
@@ -1181,6 +1374,26 @@ func (mc *MetaCache) WaitForEntryInvalidations() {
 	mc.invalidateWorker.Drain()
 }
 
+// WaitForEntryInvalidationsWithin is WaitForEntryInvalidations with a bound:
+// it reports whether every invalidation enqueued before the call was
+// processed in time. One can wait long, for a handle lock or for the kernel to
+// take a notification.
+func (mc *MetaCache) WaitForEntryInvalidationsWithin(timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		mc.invalidateWorker.Drain()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions, allowUncachedInsert bool) (metadataResponseSideEffects, error) {
 	message := resp.GetEventNotification()
 	if message == nil {
@@ -1210,13 +1423,17 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 	mc.Lock()
 	// Last-writer-wins per entry: an event at or below an entry's version is
 	// already reflected in it, and applying it would roll the entry back while
-	// the version keeps the newer claim. Each half is gated independently.
+	// the version keeps the newer claim. Each half is gated independently,
+	// except an in-place update: a reflected one must not remove its entry.
 	if resp.TsNs != 0 {
 		if oldPath != "" && mc.entryVersionBlocksLocked(ctx, oldPath, resp.TsNs, true) {
 			oldPath = ""
 		}
 		if newEntry != nil {
 			if mc.entryVersionBlocksLocked(ctx, newEntry.FullPath, resp.TsNs, false) {
+				if oldPath == newEntry.FullPath {
+					oldPath = ""
+				}
 				newEntry = nil
 			} else if mc.hardLinkVersionFloorLocked(ctx, newEntry.HardLinkId) > resp.TsNs {
 				// The group's shared content is newer than this event — the
@@ -1310,6 +1527,9 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 
 	if state == nil {
 		return nil
+	}
+	if state.discarded {
+		return ErrDirectoryBuildDiscarded
 	}
 
 	// The listing covered every child at its snapshot, so one directory floor
@@ -1593,10 +1813,17 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 		}
 		if message.OldEntry.Name != message.NewEntry.Name || resp.Directory != newDir {
 			newKey := util.NewFullPath(newDir, message.NewEntry.Name)
-			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, Signatures: signatures, RenamedTo: newKey, WasDirectory: message.OldEntry.IsDirectory})
-			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures})
+			// The file that left the old name is the one the rename moved;
+			// an event that names only the old entry is identified by the
+			// moved one, which keeps its attributes.
+			left := message.OldEntry
+			if left.GetAttributes() == nil {
+				left = message.NewEntry
+			}
+			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, Signatures: signatures, RenamedTo: newKey, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(left))
+			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures}.identifiedBy(message.NewEntry))
 		} else {
-			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures})
+			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures}.identifiedBy(message.NewEntry))
 		}
 		return invalidations
 	}
@@ -1607,12 +1834,12 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 			newDir = message.NewParentPath
 		}
 		newKey := util.NewFullPath(newDir, message.NewEntry.Name)
-		invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures})
+		invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures}.identifiedBy(message.NewEntry))
 	}
 
 	if filer_pb.IsDelete(resp) && message.OldEntry != nil {
 		oldKey := util.NewFullPath(resp.Directory, message.OldEntry.Name)
-		invalidation := EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, Deleted: true, Signatures: signatures, WasDirectory: message.OldEntry.IsDirectory}
+		invalidation := EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, Deleted: true, Signatures: signatures, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(message.OldEntry)
 		if len(message.OldEntry.HardLinkId) > 0 && message.OldEntry.HardLinkCounter > 1 {
 			invalidation.LiveHardLinkId = message.OldEntry.HardLinkId
 		}
@@ -1620,4 +1847,32 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 	}
 
 	return invalidations
+}
+
+// SetSubscriptionEpoch sets the client epoch the metadata subscription starts
+// at (default 1; each reconnect adds one). The filer refuses a second
+// subscription of the same client id and epoch while it still knows the first,
+// and replaces one of a lower epoch. A mount that took another over keeps its
+// client id, so it starts above the epoch its predecessor reached.
+func (mc *MetaCache) SetSubscriptionEpoch(epoch int32) {
+	mc.subscriptionEpoch.Store(epoch)
+}
+
+// SubscribedTsNs is the log position of the last event the metadata
+// subscription handled, applied or skipped as the mount's own. A successor
+// process resumes the subscription from it. 0 before the first event. The
+// event is in the cache by then, but its entry invalidations may still be
+// queued: see WaitForEntryInvalidationsWithin.
+func (mc *MetaCache) SubscribedTsNs() int64 {
+	return mc.subscribedTsNs.Load()
+}
+
+// NoteSubscribedTsNs records the log position of a handled subscribed event.
+func (mc *MetaCache) NoteSubscribedTsNs(tsNs int64) {
+	for {
+		current := mc.subscribedTsNs.Load()
+		if tsNs <= current || mc.subscribedTsNs.CompareAndSwap(current, tsNs) {
+			return
+		}
+	}
 }

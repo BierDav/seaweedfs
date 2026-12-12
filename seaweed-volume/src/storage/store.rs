@@ -1113,6 +1113,47 @@ impl Store {
             .sum()
     }
 
+    /// Every mounted EC shard, for `check_mounted_ec_shards`.
+    pub fn ec_shard_disk_checks(
+        &self,
+    ) -> Vec<crate::storage::erasure_coding::ec_shard::EcShardDiskCheck> {
+        self.locations
+            .iter()
+            .flat_map(|loc| loc.ec_volumes())
+            .flat_map(|(_, ecv)| ecv.shards.iter().flatten())
+            .map(|shard| shard.disk_check())
+            .collect()
+    }
+
+    /// Compares mounted EC shards with their files on disk, logs each
+    /// mismatch and returns the counts per reason.
+    pub fn check_mounted_ec_shards(
+        shards: &[crate::storage::erasure_coding::ec_shard::EcShardDiskCheck],
+    ) -> std::collections::HashMap<&'static str, usize> {
+        use crate::storage::erasure_coding::ec_shard::{EC_SHARD_GHOST, EC_SHARD_STALE_SIZE};
+        let mut counts =
+            std::collections::HashMap::from([(EC_SHARD_GHOST, 0), (EC_SHARD_STALE_SIZE, 0)]);
+        for shard in shards {
+            if let Some(reason) = shard.disk_mismatch() {
+                *counts.entry(reason).or_default() += 1;
+                tracing::warn!(
+                    volume_id = shard.volume_id.0,
+                    shard_id = shard.shard_id,
+                    dir = %shard.dir,
+                    mounted_size = shard.mounted_size,
+                    reason,
+                    "mounted ec shard disagrees with its file on disk"
+                );
+            }
+        }
+        for (reason, n) in &counts {
+            crate::metrics::EC_SHARD_DISK_MISMATCH_GAUGE
+                .with_label_values(&[reason])
+                .set(*n as f64);
+        }
+        counts
+    }
+
     /// Total EC shard count across all locations.
     pub fn ec_shard_count(&self) -> usize {
         self.locations.iter().map(|loc| loc.ec_shard_count()).sum()
@@ -3464,6 +3505,86 @@ mod tests {
     }
 
     #[test]
+    fn test_check_mounted_ec_shards_finds_ghost_and_stale_size() {
+        use crate::storage::erasure_coding::ec_shard::{EC_SHARD_GHOST, EC_SHARD_STALE_SIZE};
+        use std::collections::HashMap;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut store = make_test_store(&[dir]);
+        std::fs::write(format!("{}/col_42.ecx", dir), [0u8; 16]).unwrap();
+        let shard_path = format!("{}/col_42.ec00", dir);
+        std::fs::write(&shard_path, b"shard bytes").unwrap();
+        store.mount_ec_shards(VolumeId(42), "col", &[0]).unwrap();
+        let counts = |ghost: usize, stale: usize| {
+            HashMap::from([(EC_SHARD_GHOST, ghost), (EC_SHARD_STALE_SIZE, stale)])
+        };
+        let check = |store: &Store| Store::check_mounted_ec_shards(&store.ec_shard_disk_checks());
+        assert_eq!(check(&store), counts(0, 0));
+
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&shard_path)
+            .unwrap();
+        std::io::Write::write_all(&mut f, b"grown").unwrap();
+        drop(f);
+        assert_eq!(check(&store), counts(0, 1));
+
+        let replacement = format!("{}.new", shard_path);
+        std::fs::write(&replacement, b"shard bytes").unwrap();
+        std::fs::rename(&replacement, &shard_path).unwrap();
+        assert_eq!(check(&store), counts(1, 0));
+
+        assert!(store.locations[0].reopen_ec_shard(VolumeId(42), 0).unwrap());
+        assert_eq!(check(&store), counts(0, 0));
+
+        std::fs::remove_file(&shard_path).unwrap();
+        assert_eq!(check(&store), counts(1, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_check_mounted_ec_shards_finds_an_unreadable_replacement() {
+        use crate::storage::erasure_coding::ec_shard::EC_SHARD_GHOST;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut store = make_test_store(&[dir]);
+        std::fs::write(format!("{}/col_42.ecx", dir), [0u8; 16]).unwrap();
+        let shard_path = format!("{}/col_42.ec00", dir);
+        std::fs::write(&shard_path, b"shard bytes").unwrap();
+        store.mount_ec_shards(VolumeId(42), "col", &[0]).unwrap();
+
+        let replacement = format!("{}.new", shard_path);
+        std::fs::write(&replacement, b"shard bytes").unwrap();
+        std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::rename(&replacement, &shard_path).unwrap();
+        let counts = Store::check_mounted_ec_shards(&store.ec_shard_disk_checks());
+        assert_eq!(counts[EC_SHARD_GHOST], 1);
+    }
+
+    #[test]
+    fn test_check_mounted_ec_shards_runs_while_a_writer_holds_the_store() {
+        use crate::storage::erasure_coding::ec_shard::EC_SHARD_GHOST;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut store = make_test_store(&[dir]);
+        std::fs::write(format!("{}/col_42.ecx", dir), [0u8; 16]).unwrap();
+        let shard_path = format!("{}/col_42.ec00", dir);
+        std::fs::write(&shard_path, b"shard bytes").unwrap();
+        store.mount_ec_shards(VolumeId(42), "col", &[0]).unwrap();
+        let store = std::sync::RwLock::new(store);
+
+        let shards = store.read().unwrap().ec_shard_disk_checks();
+        let writer = store.write().unwrap();
+        std::fs::remove_file(&shard_path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(Store::check_mounted_ec_shards(&shards)).unwrap());
+        let counts = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(counts[EC_SHARD_GHOST], 1);
+        drop(writer);
+    }
+
+    #[test]
     fn test_store_volume_not_found() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap();
@@ -3587,9 +3708,10 @@ mod tests {
         let (committed, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (_, vol) = store.read().unwrap().find_volume(vid).unwrap();
+            let claim = vol.claim_compaction();
             let _sync_guard = vol.data_file_sync_lock().lock().unwrap();
             let _lease = vol.instance().write_lock();
-            let _ = committed.send(vol.commit_compact_held());
+            let _ = committed.send(claim.and_then(|claim| vol.commit_compact_held(&claim)));
         });
         result
     }
@@ -3684,6 +3806,39 @@ mod tests {
     #[test]
     fn test_read_plan_waits_out_a_commit_swap_window_redb() {
         check_read_plan_waits_out_a_commit_swap_window(NeedleMapKind::Redb, VolumeId(83));
+    }
+
+    /// The heartbeat reads every volume of the server in turn, so while a
+    /// commit holds the volume it reports the status the commit started from,
+    /// rather than an empty volume or one it has to wait out the reload for.
+    #[test]
+    fn test_status_during_a_commit_is_the_status_it_started_from() {
+        let vid = VolumeId(1365);
+        let tmp = TempDir::new().unwrap();
+        let store =
+            store_ready_to_commit(tmp.path().to_str().unwrap(), vid, NeedleMapKind::InMemory);
+        let (_, vol) = store.read().unwrap().find_volume(vid).unwrap();
+        let before = vol.collect_status();
+        assert_eq!(before.file_count, 1);
+        let footprint = vol.disk_footprint();
+        let (_hook, in_window, release) = hold_commit_in_swap_window(vid);
+        let commit = commit_like_the_rpc(store.clone(), vid);
+        in_window
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the commit never reached its swap window");
+
+        let during = vol.collect_status();
+        let footprint_during = vol.disk_footprint();
+        release.send(()).unwrap();
+        commit
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the commit never finished")
+            .unwrap();
+        assert_eq!(during, before);
+        assert_eq!(footprint_during, footprint);
+        let after = vol.collect_status();
+        assert_eq!(after.file_count, 1);
+        assert!(after.dat_file_size > 0);
     }
 
     /// A plan on a handle an unmount closed looks the volume up again and
@@ -3809,7 +3964,7 @@ mod tests {
         assert!(store.begin_compact_volume(vid, 0).unwrap().is_none());
         assert!(store.unmount_volume(vid).is_err());
         assert!(store.delete_volume(vid, false, false, false).is_err());
-        store.delete_collection("").unwrap();
+        assert!(store.delete_collection("").is_err());
         assert!(store.cleanup_compact_volume(vid).is_err());
         let (_, v) = store.find_volume(vid).unwrap();
         assert!(v.relocate_index_to(other.path().to_str().unwrap()).is_err());

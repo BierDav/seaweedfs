@@ -325,7 +325,7 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 		return nil, nil, "", nil, errCode
 	}
 
-	// 5a. Reject requests that carry x-amz-* headers outside of SignedHeaders.
+	// 5a. Reject requests with headers that require signing outside of SignedHeaders.
 	// Without this check a presigned-URL holder can inject unsigned headers
 	// (x-amz-tagging, x-amz-acl, x-amz-meta-*, x-amz-storage-class, x-amz-object-lock-*,
 	// x-amz-server-side-encryption*, etc.) that downstream handlers still persist.
@@ -335,6 +335,10 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 
 	// 6. Get the query string for the canonical request
 	queryStr := getCanonicalQueryString(r, authInfo.IsPresigned)
+
+	if errCode = refuseFips140ShortSecret(r.Context(), s3err.RemoteIP(r), identity, cred); errCode != s3err.ErrNone {
+		return nil, nil, "", nil, errCode
+	}
 
 	// 7. Define a closure for the core verification logic to avoid repetition
 	verify := func(urlPath string) (string, s3err.ErrorCode) {
@@ -402,6 +406,7 @@ hostCandidates:
 		// catalog's vended sessions name it (never a key re-read from the request).
 		// Recorded before the retarget check so that refusal names it too.
 		s3_constants.RecordAccessKeyId(r.Context(), cred.AccessKey)
+		s3_constants.RecordCredentialExpiration(r.Context(), cred.Expiration)
 		if found {
 			s3_constants.RecordStoredAccessKeyId(r.Context(), cred.AccessKey, cred.SecretKey)
 		}
@@ -609,18 +614,24 @@ func (iam *IdentityAccessManagement) vendedSessionKeyLive(owner, accessKey, fing
 // calculateAndVerifySignature contains the core logic for creating the canonical request,
 // string-to-sign, and comparing the final signature.
 func calculateAndVerifySignature(secretKey, method, urlPath, queryStr string, extractedSignedHeaders http.Header, authInfo *v4AuthInfo) (string, s3err.ErrorCode) {
-	canonicalRequest := getCanonicalRequest(extractedSignedHeaders, authInfo.HashedPayload, queryStr, urlPath, method)
-	stringToSign := getStringToSign(canonicalRequest, authInfo.Date, authInfo.Scope)
 	signingKey := getSigningKey(secretKey, authInfo.Date.Format(yyyymmdd), authInfo.Region, authInfo.Service)
-	newSignature := getSignature(signingKey, stringToSign)
-
-	if !compareSignatureV4(newSignature, authInfo.Signature) {
-		glog.V(4).Infof("Signature mismatch. Details:\n- CanonicalRequest: %q\n- StringToSign: %q\n- Calculated: %s, Provided: %s",
-			canonicalRequest, stringToSign, newSignature, authInfo.Signature)
-		return "", s3err.ErrSignatureDoesNotMatch
+	var canonicalRequest, stringToSign, newSignature string
+	for i, trim := range signV4HeaderValueTrims {
+		cr := getCanonicalRequest(extractedSignedHeaders, authInfo.HashedPayload, queryStr, urlPath, method, trim)
+		if i > 0 && cr == canonicalRequest {
+			continue // same canonical request, same signature
+		}
+		canonicalRequest = cr
+		stringToSign = getStringToSign(canonicalRequest, authInfo.Date, authInfo.Scope)
+		newSignature = getSignature(signingKey, stringToSign)
+		if compareSignatureV4(newSignature, authInfo.Signature) {
+			return newSignature, s3err.ErrNone
+		}
 	}
 
-	return newSignature, s3err.ErrNone
+	glog.V(4).Infof("Signature mismatch. Details:\n- CanonicalRequest: %q\n- StringToSign: %q\n- Calculated: %s, Provided: %s",
+		canonicalRequest, stringToSign, newSignature, authInfo.Signature)
+	return "", s3err.ErrSignatureDoesNotMatch
 }
 
 func extractV4AuthInfo(r *http.Request) (*v4AuthInfo, s3err.ErrorCode) {
@@ -919,6 +930,10 @@ func (iam *IdentityAccessManagement) doesPolicySignatureV4Match(ctx context.Cont
 		return nil, s3err.ErrAccessDenied
 	}
 
+	if errCode := refuseFips140ShortSecret(ctx, "", identity, cred); errCode != s3err.ErrNone {
+		return nil, errCode
+	}
+
 	// Get signing key.
 	signingKey := getSigningKey(cred.SecretKey, credHeader.scope.date.Format(yyyymmdd), credHeader.scope.region, credHeader.scope.service)
 
@@ -965,8 +980,8 @@ var presignedUnsignedSSECHeaders = map[string]struct{}{
 	strings.ToLower(s3_constants.AmzCopySourceServerSideEncryptionCustomerKeyMD5): {},
 }
 
-// verifySignedHeadersCoverage rejects requests that carry x-amz-* headers
-// outside of the SignedHeaders list. AWS SigV4 requires every x-amz-* header
+// verifySignedHeadersCoverage checks x-amz-* headers and the vector search
+// mode header against SignedHeaders. AWS SigV4 requires every x-amz-* header
 // present in the request to be covered by the signature; without this check a
 // presigned-URL holder can add unsigned headers (ACL, tagging, storage class,
 // user metadata, encryption options, object lock) that the server still
@@ -978,7 +993,7 @@ func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPres
 	}
 	for name := range r.Header {
 		lower := strings.ToLower(name)
-		if !strings.HasPrefix(lower, "x-amz-") {
+		if !strings.HasPrefix(lower, "x-amz-") && lower != s3_constants.SeaweedFSVectorSearchMode {
 			continue
 		}
 		if _, ok := signedSet[lower]; ok {
@@ -1216,14 +1231,14 @@ func getScope(t time.Time, region string, service string) string {
 //	<CanonicalHeaders>\n
 //	<SignedHeaders>\n
 //	<HashedPayload>
-func getCanonicalRequest(extractedSignedHeaders http.Header, payload, queryStr, urlPath, method string) string {
+func getCanonicalRequest(extractedSignedHeaders http.Header, payload, queryStr, urlPath, method string, trim func(string) string) string {
 	rawQuery := strings.Replace(queryStr, "+", "%20", -1)
 	encodedPath := encodePath(urlPath)
 	canonicalRequest := strings.Join([]string{
 		method,
 		encodedPath,
 		rawQuery,
-		getCanonicalHeaders(extractedSignedHeaders),
+		getCanonicalHeaders(extractedSignedHeaders, trim),
 		getSignedHeaders(extractedSignedHeaders),
 		payload,
 	}, "\n")
@@ -1261,7 +1276,7 @@ func getSigningKey(secretKey string, time string, region string, service string)
 }
 
 // getCanonicalHeaders generate a list of request headers with their values
-func getCanonicalHeaders(signedHeaders http.Header) string {
+func getCanonicalHeaders(signedHeaders http.Header, trim func(string) string) string {
 	var headers []string
 	vals := make(http.Header)
 	for k, vv := range signedHeaders {
@@ -1280,18 +1295,32 @@ func getCanonicalHeaders(signedHeaders http.Header) string {
 			if idx > 0 {
 				buf.WriteByte(',')
 			}
-			buf.WriteString(signV4TrimAll(v))
+			buf.WriteString(trim(v))
 		}
 		buf.WriteByte('\n')
 	}
 	return buf.String()
 }
 
-// signV4TrimAll trims leading and trailing spaces from each string in the slice, and trims sequential spaces.
+// SigV4 clients disagree on Trimall for whitespace other than the ASCII space,
+// so a signature is checked against each client's form in turn.
+var signV4HeaderValueTrims = []func(string) string{signV4TrimAll, signV4TrimAllASCIIWhitespace, signV4TrimAllWhitespace}
+
+// signV4TrimAll compresses sequential ASCII spaces in a header value to one and
+// trims leading and trailing whitespace, as the AWS SDK for Go v2 does.
 func signV4TrimAll(input string) string {
-	// Compress adjacent spaces (a space is determined by
-	// unicode.IsSpace() internally here) to a single space and trim
-	// leading and trailing spaces.
+	return strings.TrimSpace(strings.Join(strings.FieldsFunc(input, func(r rune) bool { return r == ' ' }), " "))
+}
+
+// signV4TrimAllASCIIWhitespace turns every run of spaces and tabs into a single
+// space and keeps other whitespace, as the AWS SDK for Java does.
+func signV4TrimAllASCIIWhitespace(input string) string {
+	return strings.Join(strings.FieldsFunc(input, func(r rune) bool { return r == ' ' || r == '\t' }), " ")
+}
+
+// signV4TrimAllWhitespace turns every run of whitespace into a single space and
+// trims the edges, as botocore does.
+func signV4TrimAllWhitespace(input string) string {
 	return strings.Join(strings.Fields(input), " ")
 }
 
