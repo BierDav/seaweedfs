@@ -93,20 +93,39 @@ func (t *uploadTracker) lookup(dest *remote_pb.RemoteStorageLocation) *filer_pb.
 	return t.previous[key]
 }
 
-// deleteStamp returns the stamp a delete of dest goes by: the object this
+// deleteStamps returns the stamps a delete of dest goes by: the object this
 // process last wrote there when it remembers one, since that is what the key
-// holds unless something was written over it since, and else the event's own
-// stamp.
-func (t *uploadTracker) deleteStamp(dest *remote_pb.RemoteStorageLocation, eventStamp *filer_pb.RemoteEntry) *filer_pb.RemoteEntry {
+// holds unless something was written over it since, and the event's own stamp,
+// which describes a newer object when one replaced it on the remote and
+// remote.meta.sync brought it in.
+func (t *uploadTracker) deleteStamps(dest *remote_pb.RemoteStorageLocation, eventStamp *filer_pb.RemoteEntry) []*filer_pb.RemoteEntry {
 	if t == nil || dest == nil {
-		return eventStamp
+		return []*filer_pb.RemoteEntry{eventStamp}
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if written := t.lookup(dest); written != nil {
-		return written
+	written := t.lookup(dest)
+	if written == nil {
+		return []*filer_pb.RemoteEntry{eventStamp}
 	}
-	return eventStamp
+	if eventStamp == nil || remote_storage.StillCurrent(written, eventStamp) {
+		return []*filer_pb.RemoteEntry{written}
+	}
+	return []*filer_pb.RemoteEntry{written, eventStamp}
+}
+
+// supersedes reports whether the object this process last wrote at dest is
+// not the one stamp describes: an upload whose stamp the filer refused, which
+// an event still carrying the older stamp must not restamp over, since the
+// key's delete needs the record of what it holds.
+func (t *uploadTracker) supersedes(dest *remote_pb.RemoteStorageLocation, stamp *filer_pb.RemoteEntry) bool {
+	if t == nil || dest == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	written := t.lookup(dest)
+	return written != nil && !remote_storage.StillCurrent(stamp, written)
 }
 
 // remembered reports dest's record, for tests.

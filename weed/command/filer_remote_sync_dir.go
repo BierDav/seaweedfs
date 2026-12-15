@@ -10,6 +10,7 @@ import (
 	"os"
 	"reflect"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -791,9 +792,9 @@ func processDeleteEvent(
 	// copies another entry's content onto it, a rewrite uploads over it, and a
 	// copy can land before its entry is visible. Delete only an object the
 	// last upload of this process to the key still describes (recentUploads),
-	// or, without one, the event's stamp.
+	// or the event's stamp.
 	glog.V(0).Infof("delete %s", remote_storage.FormatLocation(dest))
-	if err := deleteRemoteFileIfUnchanged(client, dest, recentUploads.deleteStamp(dest, message.OldEntry.GetRemoteEntry())); err != nil {
+	if err := deleteRemoteFileIfUnchanged(client, dest, recentUploads.deleteStamps(dest, message.OldEntry.GetRemoteEntry())...); err != nil {
 		return err
 	}
 	recentUploads.forget(dest)
@@ -834,26 +835,29 @@ func deleteRemoteFile(client remote_storage.RemoteStorageClient, dest *remote_pb
 	return nil
 }
 
-// deleteRemoteFileIfUnchanged deletes the object only while it is still the
-// one stamp describes. Backends offering a conditional delete bind the check
-// and the delete into one preconditioned request; the rest fall back to a
-// guarded stat-then-delete.
-func deleteRemoteFileIfUnchanged(client remote_storage.RemoteStorageClient, dest *remote_pb.RemoteStorageLocation, stamp *filer_pb.RemoteEntry) error {
+// deleteRemoteFileIfUnchanged deletes the object only while it is still one
+// of the stamps describes. Backends offering a conditional delete bind the
+// check and the delete into one preconditioned request; the rest fall back to
+// a guarded stat-then-delete.
+func deleteRemoteFileIfUnchanged(client remote_storage.RemoteStorageClient, dest *remote_pb.RemoteStorageLocation, stamps ...*filer_pb.RemoteEntry) error {
 	if deleter, ok := client.(remote_storage.RemoteStorageConditionalDeleter); ok {
-		deleted, err := deleter.DeleteFileIfUnchanged(dest, stamp)
-		if err != nil {
-			return err
+		for _, stamp := range stamps {
+			deleted, err := deleter.DeleteFileIfUnchanged(dest, stamp)
+			if err != nil {
+				return err
+			}
+			if deleted {
+				return nil
+			}
 		}
-		if !deleted {
-			glog.V(0).Infof("keep %s: the object changed since the delete", remote_storage.FormatLocation(dest))
-		}
+		glog.V(0).Infof("keep %s: the object changed since the delete", remote_storage.FormatLocation(dest))
 		return nil
 	}
 	live, err := client.StatFile(dest)
 	if err != nil && !errors.Is(err, remote_storage.ErrRemoteObjectNotFound) {
 		return err
 	}
-	if err == nil && !remote_storage.StillCurrent(stamp, live) {
+	if err == nil && !slices.ContainsFunc(stamps, func(stamp *filer_pb.RemoteEntry) bool { return remote_storage.StillCurrent(stamp, live) }) {
 		glog.V(0).Infof("keep %s: the object changed since the delete", remote_storage.FormatLocation(dest))
 		return nil
 	}
@@ -929,6 +933,11 @@ func processUpdateEvent(
 				// restamping a stamp's own event logs the next one, and an mtime
 				// past RemoteMtime (a touch) keeps reading dirty, forever
 				glog.V(2).Infof("skipping restamp of synced entry: %s/%s ts_ns=%d", filer_pb.MetadataEventTargetDirectory(resp), message.GetNewEntry().GetName(), resp.TsNs)
+				return nil
+			} else if recentUploads.supersedes(dest, remoteEntry) {
+				// the older stamp does not describe the unstamped upload at
+				// dest, and its key's delete still needs the record
+				glog.V(2).Infof("skipping restamp of %s: its upload is unstamped", remote_storage.FormatLocation(dest))
 				return nil
 			}
 			return updateLocalEntry(filerClient, message.NewParentPath, message.NewEntry, remoteEntry, client, dest)
