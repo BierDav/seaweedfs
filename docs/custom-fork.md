@@ -10,6 +10,15 @@
   upload was in flight. Without it the copy stays on the remote for good, and
   the filer's lazy remote lookup brings the deleted file back. Drop the patch
   (and its tests in `custom-release.yml`) once a release contains it.
+- `remote-sync-unstamped-deletes` covers what #13765 left: a delete still
+  kept the remote copy when the upload's stamp was refused (an empty file, or
+  an entry rewritten while its upload was in flight and then deleted), and
+  when the remote reported a later LastModified for the same bytes (rclone
+  serve s3 writing back to Google Drive). Git's lock files hit all three, and
+  the lazy lookup brought them back as root-owned ghosts that refused pushes
+  (2026-12-15). Submitted upstream; drop the patch once a release contains
+  it. Its tests are in `.fork-kit.toml`; `custom-release.yml` does not run them
+  yet (adding them needs a token with the `workflow` scope).
 
 Every push to `patched` tests the patches, builds `weed` for amd64 and arm64
 and publishes `ghcr.io/bierdav/seaweedfs:<release>-custom.<n>` on the upstream
