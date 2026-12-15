@@ -44,3 +44,18 @@ paths = [
   "weed/remote_storage/gcs/gcs_storage_client_test.go",
 ]
 tests = ["go test ./weed/command -run 'TestUpdateLocalEntry|TestDeleteEvent'", "go test ./weed/remote_storage/gcs"]
+
+[[patch]]
+id = "remote-sync-unstamped-deletes"
+summary = "filer.remote.sync: a delete reaches the remote when the upload's stamp was refused (empty file, entry changed or deleted mid-upload) or the remote restamped LastModified on write-back, so a lazy lookup finds no copy of a deleted file to bring back (upstream PR pending; drop once a release contains it)"
+paths = [
+  "weed/command/filer_remote_sync_unstamped.go",
+  "weed/command/filer_remote_sync_unstamped_test.go",
+  "weed/command/filer_remote_sync_dir.go",
+  "weed/command/filer_remote_sync_dir_test.go",
+  "weed/command/filer_remote_gateway_buckets.go",
+  "weed/remote_storage/remote_storage.go",
+  "weed/remote_storage/still_current_test.go",
+  "weed/filer/filer_remote_tombstone_test.go",
+]
+tests = ["go test ./weed/command -run 'TestFileCreatedAndDeletedQuickly|TestUnstampedUpload|TestStampedUploadIsForgotten|TestUpdateLocalEntry|TestDeleteEvent'", "go test ./weed/remote_storage -run TestStillCurrent", "go test ./weed/filer -run 'TestLookupOfAQuicklyDeletedFileRecreatesNothing|TestMaybeLazyFetchFromRemote'"]
