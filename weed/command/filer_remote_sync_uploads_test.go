@@ -79,6 +79,12 @@ func (s *objectStore) StatFile(loc *remote_pb.RemoteStorageLocation) (*filer_pb.
 	return s.entryOf(loc, o), nil
 }
 
+// UpdateFileMetadata leaves the object as it is, as S3 does when the
+// extended attributes did not change.
+func (s *objectStore) UpdateFileMetadata(*remote_pb.RemoteStorageLocation, *filer_pb.Entry, *filer_pb.Entry) (*filer_pb.RemoteEntry, error) {
+	return nil, nil
+}
+
 func (s *objectStore) DeleteFile(loc *remote_pb.RemoteStorageLocation) error {
 	delete(s.objects, loc.Path)
 	return nil
@@ -369,5 +375,88 @@ func TestUploadTrackerKeepsTwoGenerations(t *testing.T) {
 	}
 	if tr.remembered(loc(half)) == nil || tr.remembered(loc(2*half)) == nil {
 		t.Error("dropped the records of the last two generations")
+	}
+}
+
+// TestMetadataUpdateKeepsTheUnstampedUpload: a chmod during a rewrite's
+// upload refuses the rewrite's stamp, and the chmod's own event carries the
+// stamp of the object before the rewrite. Restamping with it neither
+// describes the object at the key nor may drop the record its delete needs.
+func TestMetadataUpdateKeepsTheUnstampedUpload(t *testing.T) {
+	for _, deletedFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("deleted before the chmod event %v", deletedFirst), func(t *testing.T) {
+			resetRecentUploads(t)
+			v0 := lockEntry("aaaa\n", 1786096669)
+			c, remote := newSyncFiler(t, v0), newObjectStore()
+			if err := processCreateEvent(c, c, "", remote, syncMount, syncMountLoc, createEvent(v0), false, ""); err != nil {
+				t.Fatal(err)
+			}
+			stamped := c.get("main.lock")
+			if stamped.GetRemoteEntry() == nil {
+				t.Fatal("precondition: the first upload was not stamped")
+			}
+			rewrite := proto.Clone(stamped).(*filer_pb.Entry)
+			rewrite.Content = []byte("bbbb\n")
+			rewrite.Attributes.Mtime = remote.now + 1
+			chmod := proto.Clone(rewrite).(*filer_pb.Entry)
+			chmod.Attributes.FileMode = 0600
+			c.set(rewrite)
+			remote.onWrite = func() { c.set(chmod); remote.onWrite = nil }
+			if err := processUpdateEvent(c, c, "", remote, syncMount, syncMountLoc, updateEvent(stamped, rewrite)); err != nil {
+				t.Fatal(err)
+			}
+			if deletedFirst {
+				c.remove("main.lock")
+			}
+			if err := processUpdateEvent(c, c, "", remote, syncMount, syncMountLoc, updateEvent(rewrite, chmod)); err != nil {
+				t.Fatal(err)
+			}
+			if !deletedFirst {
+				if got := c.get("main.lock").GetRemoteEntry(); !proto.Equal(got, chmod.GetRemoteEntry()) {
+					t.Errorf("entry restamped with %v, which does not describe the unstamped upload", got)
+				}
+				c.remove("main.lock")
+			}
+			if err := processDeleteEvent(c, remote, syncMount, syncMountLoc, deleteEvent(chmod)); err != nil {
+				t.Fatal(err)
+			}
+			if o, ok := remote.objects[lockKey]; ok {
+				t.Errorf("the remote still holds %s (%q)", lockKey, o.body)
+			}
+		})
+	}
+}
+
+// TestDeleteGoesByAnImportedStamp: after this process uploaded and stamped a
+// key, another writer replaced the object and remote.meta.sync brought it in.
+// The delete's event carries the newer object's stamp, and that object goes
+// although the remembered upload no longer describes the key.
+func TestDeleteGoesByAnImportedStamp(t *testing.T) {
+	resetRecentUploads(t)
+	v0 := lockEntry("aaaa\n", 1786096669)
+	c, remote := newSyncFiler(t, v0), newObjectStore()
+	if err := processCreateEvent(c, c, "", remote, syncMount, syncMountLoc, createEvent(v0), false, ""); err != nil {
+		t.Fatal(err)
+	}
+	stamped := c.get("main.lock")
+	if stamped.GetRemoteEntry() == nil || recentUploads.remembered(&remote_pb.RemoteStorageLocation{Name: syncMountLoc.Name, Bucket: syncMountLoc.Bucket, Path: lockKey}) == nil {
+		t.Fatal("precondition: the upload was not stamped and remembered")
+	}
+	replaced := remote.entryOf(syncMountLoc, remote.put(lockKey, []byte("bbbbbb\n")))
+	imported := proto.Clone(stamped).(*filer_pb.Entry)
+	imported.Content = nil
+	imported.RemoteEntry = replaced
+	imported.Attributes.Mtime = replaced.RemoteMtime
+	imported.Attributes.FileSize = uint64(replaced.RemoteSize)
+	c.set(imported)
+	if err := processUpdateEvent(c, c, "", remote, syncMount, syncMountLoc, updateEvent(stamped, imported)); err != nil {
+		t.Fatal(err)
+	}
+	c.remove("main.lock")
+	if err := processDeleteEvent(c, remote, syncMount, syncMountLoc, deleteEvent(imported)); err != nil {
+		t.Fatal(err)
+	}
+	if o, ok := remote.objects[lockKey]; ok {
+		t.Errorf("the remote still holds %s (%q)", lockKey, o.body)
 	}
 }
