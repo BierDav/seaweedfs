@@ -424,6 +424,9 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 						// produced when the backend reports it
 						if updated != nil {
 							remoteEntry = updated
+						} else if recentUploads.supersedes(oldDest, remoteEntry) {
+							glog.V(2).Infof("skipping restamp of %s: its upload is unstamped", remote_storage.FormatLocation(oldDest))
+							return nil
 						}
 						return updateLocalEntry(option, message.NewParentPath, message.NewEntry, remoteEntry, client, oldDest)
 					}
@@ -501,7 +504,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				}
 				deleteOldFile = func() error {
 					glog.V(0).Infof("delete %s", remote_storage.FormatLocation(oldDest))
-					if err := deleteRemoteFileIfUnchanged(client, oldDest, recentUploads.deleteStamp(oldDest, message.OldEntry.GetRemoteEntry())); err != nil {
+					if err := deleteRemoteFileIfUnchanged(client, oldDest, recentUploads.deleteStamps(oldDest, message.OldEntry.GetRemoteEntry())...); err != nil {
 						return err
 					}
 					recentUploads.forget(oldDest)
