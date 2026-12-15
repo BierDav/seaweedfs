@@ -357,7 +357,7 @@ func TestUploadTrackerKeepsTwoGenerations(t *testing.T) {
 	}
 	remember := func(from, to int) {
 		for i := from; i < to; i++ {
-			tr.remember(loc(i), &filer_pb.RemoteEntry{RemoteETag: fmt.Sprint(i)})
+			tr.remember(loc(i), &filer_pb.RemoteEntry{RemoteETag: fmt.Sprint(i)}, true)
 		}
 	}
 	half := recentUploadsRemembered / 2
@@ -375,6 +375,26 @@ func TestUploadTrackerKeepsTwoGenerations(t *testing.T) {
 	}
 	if tr.remembered(loc(half)) == nil || tr.remembered(loc(2*half)) == nil {
 		t.Error("dropped the records of the last two generations")
+	}
+}
+
+// TestRefusedRestampKeepsALandedRecord: a chmod restamps a landed upload, and
+// the filer refuses it because the entry changed meanwhile. The entry still
+// carries the landed stamp, so an imported stamp restamps as usual, while a
+// refused upload of another object still holds an older stamp back.
+func TestRefusedRestampKeepsALandedRecord(t *testing.T) {
+	tr := newUploadTracker()
+	dest := &remote_pb.RemoteStorageLocation{Name: "drive", Bucket: "repos", Path: "/main.lock"}
+	landed := &filer_pb.RemoteEntry{RemoteETag: "a", RemoteSize: 5}
+	imported := &filer_pb.RemoteEntry{RemoteETag: "b", RemoteSize: 7}
+	tr.remember(dest, landed, true)
+	tr.remember(dest, landed, false)
+	if tr.supersedes(dest, imported) {
+		t.Error("a refused restamp of the landed upload holds back the imported stamp")
+	}
+	tr.remember(dest, &filer_pb.RemoteEntry{RemoteETag: "c", RemoteSize: 5}, false)
+	if !tr.supersedes(dest, landed) {
+		t.Error("a refused upload of another object lets the older stamp restamp over it")
 	}
 }
 
@@ -458,5 +478,36 @@ func TestDeleteGoesByAnImportedStamp(t *testing.T) {
 	}
 	if o, ok := remote.objects[lockKey]; ok {
 		t.Errorf("the remote still holds %s (%q)", lockKey, o.body)
+	}
+}
+
+// TestMetadataUpdateRestampsAnImportedObject: after this process uploaded and
+// stamped a key, another writer replaced the object and remote.meta.sync
+// brought it in. A chmod restamps the entry with the imported stamp, as the
+// landed upload no longer describes the key.
+func TestMetadataUpdateRestampsAnImportedObject(t *testing.T) {
+	resetRecentUploads(t)
+	v0 := lockEntry("aaaa\n", 1786096669)
+	c, remote := newSyncFiler(t, v0), newObjectStore()
+	if err := processCreateEvent(c, c, "", remote, syncMount, syncMountLoc, createEvent(v0), false, ""); err != nil {
+		t.Fatal(err)
+	}
+	stamped := c.get("main.lock")
+	if stamped.GetRemoteEntry() == nil {
+		t.Fatal("precondition: the upload was not stamped")
+	}
+	imported := proto.Clone(stamped).(*filer_pb.Entry)
+	imported.Content = []byte("bbbbbb\n")
+	imported.RemoteEntry = remote.entryOf(syncMountLoc, remote.put(lockKey, imported.Content))
+	imported.Attributes.Mtime = imported.RemoteEntry.RemoteMtime
+	imported.Attributes.FileSize = uint64(len(imported.Content))
+	chmod := proto.Clone(imported).(*filer_pb.Entry)
+	chmod.Attributes.FileMode = 0600
+	c.set(chmod)
+	if err := processUpdateEvent(c, c, "", remote, syncMount, syncMountLoc, updateEvent(imported, chmod)); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.get("main.lock").GetRemoteEntry(); got.GetLastLocalSyncTsNs() == chmod.GetRemoteEntry().GetLastLocalSyncTsNs() {
+		t.Errorf("the chmod of the imported object was not restamped: %v", got)
 	}
 }
