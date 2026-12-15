@@ -58,4 +58,4 @@ paths = [
   "weed/remote_storage/still_current_test.go",
   "weed/filer/filer_remote_tombstone_test.go",
 ]
-tests = ["go test ./weed/command -run 'TestFileCreatedAndDeletedQuickly|TestRememberedUpload|TestStampReplaces|TestUploadTracker|TestMetadataUpdateKeepsTheUnstampedUpload|TestDeleteGoesByAnImportedStamp|TestUpdateLocalEntry|TestDeleteEvent'", "go test ./weed/remote_storage -run TestStillCurrent", "go test ./weed/filer -run 'TestLookupOfAQuicklyDeletedFileRecreatesNothing|TestMaybeLazyFetchFromRemote'"]
+tests = ["go test ./weed/command -run 'TestFileCreatedAndDeletedQuickly|TestRememberedUpload|TestStampReplaces|TestUploadTracker|TestMetadataUpdate|TestRefusedRestamp|TestDeleteGoesByAnImportedStamp|TestUpdateLocalEntry|TestDeleteEvent'", "go test ./weed/remote_storage -run TestStillCurrent", "go test ./weed/filer -run 'TestLookupOfAQuicklyDeletedFileRecreatesNothing|TestMaybeLazyFetchFromRemote'"]
