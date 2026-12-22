@@ -52,6 +52,10 @@ paths = [
   "weed/mq/kafka/protocol/fetch_storage_error_test.go",
   "weed/mq/kafka/protocol/handler.go",
   "weed/mq/kafka/protocol/metadata_unavailable_test.go",
+  "weed/mq/kafka/integration/topic_info_filer_test.go",
+  "weed/mq/kafka/protocol/produce.go",
+  "weed/mq/kafka/protocol/produce_error_test.go",
+  "weed/mq/kafka/protocol/topic_autocreate_test.go",
 ]
 tests = [
   "go test ./weed/mq/kafka/integration ./weed/mq/kafka/protocol",
@@ -103,4 +107,25 @@ paths = [
 ]
 tests = [
   "go test ./weed/mq/kafka/protocol -run 'ManyTopics|KeepsTheBody'",
+]
+
+[[patch]]
+id = "mq-kafka-append-time"
+summary = "kafka gateway: answer produce with the append time in milliseconds (offered upstream; drop once a release contains it)"
+paths = [
+  "weed/mq/kafka/protocol/produce.go",
+  "weed/mq/kafka/protocol/produce_append_time_test.go",
+]
+tests = [
+  "go test ./weed/mq/kafka/protocol -run AppendTime",
+]
+
+[[patch]]
+id = "mq-kafka-idle-connections"
+summary = "kafka gateway: close idle connections after 10 minutes, not 30 seconds (offered upstream; drop once a release contains it)"
+paths = [
+  "weed/mq/kafka/protocol/handler.go",
+]
+tests = [
+  "go test ./weed/mq/kafka/protocol",
 ]
