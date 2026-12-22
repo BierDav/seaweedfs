@@ -85,10 +85,31 @@ func TestMarkVolumeReadonlyCanDelete(t *testing.T) {
 	require.Error(t, err, "plain readonly must reject deletes")
 
 	// -writable clears the state again.
-	require.NoError(t, store2.MarkVolumeWritable(vid))
+	require.NoError(t, store2.MarkVolumeWritable(vid, false))
 	require.False(t, v2.IsReadOnly())
-	_, err = store2.WriteVolumeNeedle(vid, newRandomNeedle(5), true, false)
+	n5 := newRandomNeedle(5)
+	_, err = store2.WriteVolumeNeedle(vid, n5, true, false)
 	require.NoError(t, err)
+
+	// The master's transient canDelete mark keeps a strict freeze it raced,
+	// but still applies to a writable volume.
+	require.NoError(t, store2.MarkVolumeReadonly(vid, false, false))
+	require.NoError(t, store2.MarkVolumeReadonly(vid, true, false))
+	require.True(t, v2.noWriteOrDelete)
+	require.False(t, v2.noWriteCanDelete)
+	_, err = store2.DeleteVolumeNeedle(vid, n5, false)
+	require.Error(t, err, "the strict freeze must keep rejecting deletes")
+	require.NoError(t, store2.MarkVolumeWritable(vid, false))
+	require.NoError(t, store2.MarkVolumeReadonly(vid, true, false))
+	require.False(t, v2.noWriteOrDelete)
+	require.True(t, v2.noWriteCanDelete)
+
+	// The master's quarantine lift clears that mark but keeps a strict freeze.
+	require.NoError(t, store2.MarkVolumeWritable(vid, true))
+	require.False(t, v2.IsReadOnly())
+	require.NoError(t, store2.MarkVolumeReadonly(vid, false, false))
+	require.ErrorIs(t, store2.MarkVolumeWritable(vid, true), ErrVolumeStrictReadOnly)
+	require.True(t, v2.noWriteOrDelete)
 	store2.Close()
 }
 
@@ -216,4 +237,29 @@ func TestMarkVolumeReadonlyCanDelete_CountsDeletesAfterRestart(t *testing.T) {
 	require.NotNil(t, v3)
 	require.Equal(t, afterDeletes, counters(v3))
 	store3.Close()
+}
+
+// A write accepted before the stop would be lost if the mount is undone.
+func TestVolumeMountedStoppedRefusesWritesUntilResumed(t *testing.T) {
+	store := newSingleDirStore(t, t.TempDir())
+	const vid = needle.VolumeId(12)
+	require.NoError(t, store.AddVolume(vid, "", NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0))
+	require.NoError(t, store.UnmountVolume(vid))
+
+	location := store.Locations[0]
+	prepared := false
+	require.True(t, location.LoadVolume(0, vid, NeedleMapInMemory, nil, true, func(*Volume) {
+		prepared = true
+		_, found := location.FindVolume(vid)
+		require.False(t, found, "the volume can be found before it is prepared")
+	}))
+	require.True(t, prepared)
+	require.NoError(t, store.UnmountVolume(vid))
+
+	require.NoError(t, store.MountVolumeAt(location, vid, nil, func(v *Volume) { v.StopWrites() }))
+	_, err := store.WriteVolumeNeedle(vid, newRandomNeedle(1), true, false)
+	require.Error(t, err)
+	store.ResumeVolumeWrites(store.GetVolume(vid))
+	_, err = store.WriteVolumeNeedle(vid, newRandomNeedle(1), true, false)
+	require.NoError(t, err)
 }

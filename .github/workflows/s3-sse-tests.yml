@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'weed/s3api/s3_sse_*.go'
+      - 'weed/s3api/s3_sse/**'
       - 'weed/s3api/s3api_object_handlers.go'
       - 'weed/s3api/s3api_object_handlers_put.go'
       - 'weed/s3api/s3api_object_handlers_copy*.go'
@@ -15,6 +16,7 @@ on:
     branches: [ master, main ]
     paths:
       - 'weed/s3api/s3_sse_*.go'
+      - 'weed/s3api/s3_sse/**'
       - 'weed/s3api/s3api_object_handlers.go'
       - 'weed/s3api/s3api_object_handlers_put.go'
       - 'weed/s3api/s3api_object_handlers_copy*.go'
@@ -50,7 +52,7 @@ jobs:
         uses: ./.github/actions/cleanup-stale-fuse-mounts
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: 'go.mod'
           cache: ${{ runner.environment == 'github-hosted' }}
@@ -119,7 +121,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: 'go.mod'
           cache: ${{ runner.environment == 'github-hosted' }}
@@ -168,7 +170,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: 'go.mod'
           cache: ${{ runner.environment == 'github-hosted' }}
@@ -218,7 +220,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: 'go.mod'
           cache: ${{ runner.environment == 'github-hosted' }}
@@ -268,7 +270,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: 'go.mod'
           cache: ${{ runner.environment == 'github-hosted' }}
@@ -320,7 +322,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: 'go.mod'
           cache: ${{ runner.environment == 'github-hosted' }}
@@ -369,7 +371,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: 'go.mod'
           cache: ${{ runner.environment == 'github-hosted' }}

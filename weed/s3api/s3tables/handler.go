@@ -44,6 +44,9 @@ const (
 	// ExtendedKeyMoving holds the metadata an update moving a record's root is
 	// about to write, so the record holds both roots until the move lands.
 	ExtendedKeyMoving = s3_constants.ExtS3TablesPrefix + "moving"
+	// ExtendedKeyTopicDetached marks a table an MQ topic left while it held no
+	// snapshot; the topic's copier refuses to publish onto a table carrying it.
+	ExtendedKeyTopicDetached = s3_constants.ExtS3TablesPrefix + "topicDetached"
 
 	// ExtendedKeyVectorPolicy is written by the S3 Vectors service on table
 	// buckets. It lives here rather than in the vectors package so the catalog
@@ -81,6 +84,7 @@ type S3TablesHandler struct {
 	defaultAllow    bool // Whether to allow access by default (for zero-config IAM)
 	trusted         bool // Trusted local tooling (shell/admin) bypasses authorization
 	iamAuthorizer   IAMAuthorizer
+	iamPolicy       IAMPolicyEvaluator
 	localAccountIDs func(string) bool
 	oidcIssuers     func(context.Context) []string
 	canEncrypt      func() bool
@@ -208,6 +212,8 @@ func (h *S3TablesHandler) HandleRequest(w http.ResponseWriter, r *http.Request, 
 		err = h.handleRegisterTable(w, r, filerClient)
 	case "GetTable":
 		err = h.handleGetTable(w, r, filerClient)
+	case "GetTableMetadataLocation":
+		err = h.handleGetTableMetadataLocation(w, r, filerClient)
 	case "ListTables":
 		err = h.handleListTables(w, r, filerClient)
 	case "UpdateTable":
@@ -461,11 +467,15 @@ func normalizePrincipalID(id string) string {
 // getIdentityActions extracts the action list from the identity object in the request context.
 // Uses reflection to avoid import cycles with s3api package.
 func getIdentityActions(r *http.Request) []string {
+	return identityActionList(r, "Actions")
+}
+
+func identityActionList(r *http.Request, field string) []string {
 	val, ok := getIdentityStructValue(r)
 	if !ok {
 		return nil
 	}
-	actionsField := val.FieldByName("Actions")
+	actionsField := val.FieldByName(field)
 	if !actionsField.IsValid() || actionsField.Kind() != reflect.Slice {
 		return nil
 	}
@@ -565,10 +575,11 @@ func isAuthError(err error) bool {
 // authorizeAbsentTarget reports whether the caller may learn the target
 // resolved to nothing, so a caller without a grant gets the same response a
 // denied existing target would give. The bucket named by the target still
-// applies whatever metadata and policy load; with nothing readable to
-// evaluate, only an identity-level grant on the operation, the admin, or a
-// default-allow deployment passes.
-func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient FilerClient, operation, bucketName, namespace, name, resourceARN string) bool {
+// applies its metadata and policy, and one that cannot be read refuses; with
+// no bucket to evaluate, only an identity-level grant on the operation, the
+// admin, or a default-allow deployment passes. A non-nil grant also passes an action it
+// allows on the target's canonical ARN, unless a Deny on the bucket or the target vetoes it.
+func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient FilerClient, operation, bucketName, namespace, name, resourceARN string, grant iamGrant) bool {
 	principal := h.getAccountID(r)
 	if principal == "" {
 		return false
@@ -578,19 +589,27 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 	var bucketTags map[string]string
 	if bucketName != "" {
 		bucketPath := GetTableBucketPath(bucketName)
-		_ = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-			if data, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyMetadata); err == nil {
+		err := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
+			if errors.Is(err, filer_pb.ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if data, err := extendedAttr(bucket, ExtendedKeyMetadata); err == nil {
 				var meta tableBucketMetadata
 				if json.Unmarshal(data, &meta) == nil {
 					bucketOwner = meta.OwnerAccountID
 				}
 			}
-			if policy, err := h.readPolicy(r, client, bucketPath); err == nil {
-				bucketPolicy = policy
-			}
-			bucketTags, _ = h.readTags(r.Context(), client, bucketPath)
+			bucketPolicy = policyFromEntry(bucket)
+			bucketTags, _ = tagsFromEntry(bucket)
 			return nil
 		})
+		if err != nil {
+			return false
+		}
 	}
 
 	bucketARN := h.generateTableBucketARN(bucketOwner, bucketName)
@@ -614,6 +633,8 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 		TableName:        name,
 		TableBucketTags:  bucketTags,
 		IdentityActions:  getIdentityActions(r),
+		ActionBoundary:   h.actionBoundaryFor(r),
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	if canonicalARN == bucketARN {
@@ -627,7 +648,13 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 		bucketOwner, bucketPolicy, bucketARN, ctx) {
 		return true
 	}
-	return bucketOwner == "" && checkPermission(operation, principal, "", "", resourceARN, ctx)
+	if bucketOwner == "" && checkPermission(operation, principal, "", "", resourceARN, ctx) {
+		return true
+	}
+	return grant != nil && !matchesDenyStatement(operation, principal, bucketPolicy, bucketARN, ctx) &&
+		!identityPolicyDenies(operation, bucketARN, ctx) &&
+		!identityPolicyDenies(operation, canonicalARN, ctx) &&
+		grant(operation, canonicalARN, ctx)
 }
 
 func (h *S3TablesHandler) readTags(ctx context.Context, client filer_pb.SeaweedFilerClient, path string) (map[string]string, error) {

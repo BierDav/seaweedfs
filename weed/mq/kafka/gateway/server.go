@@ -88,7 +88,11 @@ func NewServer(opts Options) *Server {
 		clientHost = "127.0.0.1:9092" // Default Kafka port
 	}
 
-	handler, err = protocol.NewSeaweedMQBrokerHandler(opts.Masters, opts.FilerGroup, clientHost)
+	if opts.DefaultPartitions > 0 {
+		handler, err = protocol.NewSeaweedMQBrokerHandlerWithDefaults(opts.Masters, opts.FilerGroup, clientHost, opts.DefaultPartitions)
+	} else {
+		handler, err = protocol.NewSeaweedMQBrokerHandler(opts.Masters, opts.FilerGroup, clientHost)
+	}
 	if err != nil {
 		glog.Fatalf("Failed to create SeaweedMQ handler with masters %s: %v", opts.Masters, err)
 	}
@@ -195,6 +199,12 @@ func (s *Server) Start() error {
 			s.wg.Add(1)
 			go func(c net.Conn) {
 				defer s.wg.Done()
+				defer func() {
+					if r := recover(); r != nil {
+						glog.Errorf("handle conn %v: panic: %v", c.RemoteAddr(), r)
+						c.Close()
+					}
+				}()
 				if err := s.handler.HandleConn(s.ctx, c); err != nil {
 					glog.V(1).Infof("handle conn %v: %v", c.RemoteAddr(), err)
 				}

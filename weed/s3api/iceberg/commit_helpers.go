@@ -64,9 +64,10 @@ func (s *Server) stageOwnedMetadata(ctx context.Context, metadataBucket, metadat
 // path can be reused once this request's file is gone — the table dropped and
 // its directory purged, then a new create staging the same v1.metadata.json —
 // so the delete goes through only while the entry still carries this
-// request's token, and a replacement is left alone.
+// request's token, and a replacement is left alone. A client that disconnected
+// does not stop it.
 func (s *Server) discardStagedMetadata(ctx context.Context, metadataBucket, metadataPath, metadataFileName, metadataLocation, token string) {
-	err := s.deleteStagedMetadataFile(ctx, metadataBucket, metadataPath, metadataFileName, token)
+	err := s.deleteStagedMetadataFile(context.WithoutCancel(ctx), metadataBucket, metadataPath, metadataFileName, token)
 	if errors.Is(err, errStagedFileReplaced) {
 		glog.V(1).Infof("Iceberg: keeping metadata file %s, it is no longer the one this request staged: %v", metadataLocation, err)
 		return
@@ -132,6 +133,19 @@ func isS3TablesConflict(err error) bool {
 	}
 	var tableErr *s3tables.S3TablesError
 	return errors.As(err, &tableErr) && tableErr.Type == s3tables.ErrCodeConflict
+}
+
+// commitConflictMessage is the reason a commit conflict reports: rows the
+// table admitted are still pending, or the version token is stale.
+func commitConflictMessage(err error) string {
+	var tableErr *s3tables.S3TablesError
+	if errors.As(err, &tableErr) && strings.Contains(tableErr.Message, s3tables.ErrRowsPending.Error()) {
+		return tableErr.Message
+	}
+	if errors.Is(err, s3tables.ErrRowsPending) {
+		return err.Error()
+	}
+	return "Version token mismatch"
 }
 
 func isS3TablesNotFound(err error) bool {

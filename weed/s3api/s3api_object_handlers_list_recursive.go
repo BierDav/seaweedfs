@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -33,12 +34,17 @@ var errRecursiveListFallback = errors.New("listing needs the directory walk")
 // declined or the bucket holds what only the walk renders; the page is then
 // left to the walk.
 func (s3a *S3ApiServer) listRecursiveFromStore(ctx context.Context, client filer_pb.SeaweedFilerClient, req listObjectsRequest) (response ListBucketResult, ok bool, err error) {
+	if time.Now().UnixNano() < s3a.recursiveListNotUntil.Load() {
+		return response, false, nil
+	}
 	if until, found := s3a.recursiveListDeclined.Load(req.bucket); found && time.Now().Before(until.(time.Time)) {
 		return response, false, nil
 	}
 	prefix := strings.TrimLeft(req.prefix, "/")
 	marker := strings.TrimLeft(req.marker, "/")
-	if strings.Contains(prefix, "//") || req.requestMarker != req.marker {
+	// the lookups below join prefix and marker into filer paths
+	if strings.Contains(prefix, "//") || req.requestMarker != req.marker ||
+		util.FullPath(prefix).HasDotSegment() || util.FullPath(marker).HasDotSegment() {
 		return response, false, nil
 	}
 	if markerSortsBeforePrefix(prefix, marker) {
@@ -56,7 +62,7 @@ func (s3a *S3ApiServer) listRecursiveFromStore(ctx context.Context, client filer
 		if dir != "" {
 			parent = bucketDir + "/" + dir
 		}
-		resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: parent, Name: name})
+		resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: parent, Name: name, SkipRemoteFetch: true})
 		if errors.Is(lookupErr, filer_pb.ErrNotFound) {
 			continue
 		}
@@ -115,6 +121,12 @@ func (s3a *S3ApiServer) listRecursiveFromStore(ctx context.Context, client filer
 		}
 		switch {
 		case errors.Is(listErr, errRecursiveListFallback):
+			return response, false, nil
+		case filer_pb.IsRecursiveListingNever(listErr):
+			// the filer's store can list nothing recursively, whatever the
+			// bucket: one ask per retry period for all of them, not one each.
+			// Not for good: the next filer this gateway reaches may differ.
+			s3a.recursiveListNotUntil.Store(time.Now().Add(recursiveListRetry).UnixNano())
 			return response, false, nil
 		case status.Code(listErr) == codes.Unimplemented, status.Code(listErr) == codes.PermissionDenied:
 			s3a.recursiveListDeclined.Store(req.bucket, time.Now().Add(recursiveListRetry))
