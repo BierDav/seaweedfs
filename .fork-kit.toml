@@ -92,3 +92,15 @@ paths = [
 tests = [
   "go vet ./weed/command",
 ]
+
+[[patch]]
+id = "mq-kafka-create-topics"
+summary = "kafka gateway: parse long requests of flexible versions from their start, so many topics can be created at once (offered upstream; drop once a release contains it)"
+paths = [
+  "weed/mq/kafka/protocol/flexible_versions.go",
+  "weed/mq/kafka/protocol/handler.go",
+  "weed/mq/kafka/protocol/create_topics_test.go",
+]
+tests = [
+  "go test ./weed/mq/kafka/protocol -run 'ManyTopics|KeepsTheBody'",
+]
