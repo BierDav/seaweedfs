@@ -52,6 +52,10 @@ paths = [
   "weed/mq/kafka/protocol/fetch_storage_error_test.go",
   "weed/mq/kafka/protocol/handler.go",
   "weed/mq/kafka/protocol/metadata_unavailable_test.go",
+  "weed/mq/kafka/integration/topic_info_filer_test.go",
+  "weed/mq/kafka/protocol/produce.go",
+  "weed/mq/kafka/protocol/produce_error_test.go",
+  "weed/mq/kafka/protocol/topic_autocreate_test.go",
 ]
 tests = [
   "go test ./weed/mq/kafka/integration ./weed/mq/kafka/protocol",
@@ -78,9 +82,11 @@ paths = [
   "weed/mq/kafka/gateway/server.go",
   "weed/mq/kafka/protocol/handler.go",
   "weed/mq/kafka/protocol/advertised_address_test.go",
+  "weed/mq/kafka/gateway/server_address_test.go",
 ]
 tests = [
   "go test ./weed/mq/kafka/protocol -run AdvertisedAddress",
+  "go test ./weed/mq/kafka/gateway",
 ]
 
 [[patch]]
@@ -103,4 +109,37 @@ paths = [
 ]
 tests = [
   "go test ./weed/mq/kafka/protocol -run 'ManyTopics|KeepsTheBody'",
+]
+
+[[patch]]
+id = "mq-kafka-append-time"
+summary = "kafka gateway: answer produce with the append time in milliseconds (offered upstream; drop once a release contains it)"
+paths = [
+  "weed/mq/kafka/protocol/produce.go",
+  "weed/mq/kafka/protocol/produce_append_time_test.go",
+]
+tests = [
+  "go test ./weed/mq/kafka/protocol -run AppendTime",
+]
+
+[[patch]]
+id = "mq-kafka-idle-connections"
+summary = "kafka gateway: close idle connections after 10 minutes, not 30 seconds (offered upstream; drop once a release contains it)"
+paths = [
+  "weed/mq/kafka/protocol/handler.go",
+]
+tests = [
+  "go test ./weed/mq/kafka/protocol",
+]
+
+[[patch]]
+id = "log-buffer-small-windows"
+summary = "log_buffer: size the copies of small windows by their content, so a broker needs about a quarter of the memory (offered upstream; drop once a release contains it)"
+paths = [
+  "weed/util/log_buffer/log_buffer.go",
+  "weed/util/log_buffer/sealed_buffer.go",
+  "weed/util/log_buffer/sealed_buffer_memory_test.go",
+]
+tests = [
+  "go test ./weed/util/log_buffer",
 ]

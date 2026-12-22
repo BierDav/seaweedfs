@@ -28,13 +28,30 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"github.com/seaweedfs/seaweedfs/weed/util/mem"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
 // maxRequestSize bounds one Kafka request, like socket.request.max.bytes, whose default it is.
 const maxRequestSize = 100 << 20
+
+// readRequest grows the buffer as the bytes arrive, so a size header alone cannot reserve maxRequestSize.
+func readRequest(r io.Reader, size int) ([]byte, error) {
+	buf := make([]byte, 0, min(size, 1<<20))
+	for {
+		n, err := io.ReadFull(r, buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			return nil, err
+		}
+		if len(buf) == size {
+			return buf, nil
+		}
+		grown := make([]byte, len(buf), min(size, 2*cap(buf)))
+		copy(grown, buf)
+		buf = grown
+	}
+}
 
 // GetAdvertisedAddress returns the host:port that should be advertised to clients
 // This handles the Docker networking issue where internal IPs aren't reachable by external clients
@@ -578,7 +595,8 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 
 	// Track consecutive read timeouts to detect stale/CLOSE_WAIT connections
 	consecutiveTimeouts := 0
-	const maxConsecutiveTimeouts = 3 // Give up after 3 timeouts in a row
+	// Kafka's default for connections.max.idle.ms. Clients report a connection closed earlier as a lost broker.
+	maxConsecutiveTimeouts := int(10 * time.Minute / timeoutConfig.ReadTimeout)
 
 	// Separate control plane from data plane
 	// Control plane: Metadata, Heartbeat, JoinGroup, etc. (must be fast, never block)
@@ -895,21 +913,11 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 		if err := conn.SetReadDeadline(time.Now().Add(timeoutConfig.ReadTimeout)); err != nil {
 		}
 
-		// Read the message into a pooled buffer, then copy to owned memory
-		// and return the pool buffer immediately.  The previous code used
-		// defer mem.Free which accumulated one deferred free per iteration,
-		// leaking pool buffers for the connection lifetime and risking
-		// use-after-free when the defers ran before processing goroutines
-		// finished draining.
-		poolBuf := mem.Allocate(int(size))
-		if _, err := io.ReadFull(r, poolBuf); err != nil {
-			mem.Free(poolBuf)
+		messageBuf, err := readRequest(r, int(size))
+		if err != nil {
 			_ = HandleTimeoutError(err, "read") // errorCode
 			return fmt.Errorf("read message: %w", err)
 		}
-		messageBuf := make([]byte, int(size))
-		copy(messageBuf, poolBuf)
-		mem.Free(poolBuf)
 
 		// Parse at least the basic header to get API key and correlation ID
 		if len(messageBuf) < 8 {
@@ -1968,8 +1976,10 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 			binary.BigEndian.PutUint32(partitionIDBytes, partitionID)
 			response = append(response, partitionIDBytes...)
 
-			// Error code (0 = no error)
+			// Error code, filled in below
+			errorCodeOffset := len(response)
 			response = append(response, 0, 0)
+			errorCode := ErrorCodeNone
 
 			// Use direct SMQ reading - no ledgers needed
 			// SMQ handles offset management internally
@@ -1981,7 +1991,7 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 				// Get the actual earliest offset from SMQ
 				earliestOffset, err := h.seaweedMQHandler.GetEarliestOffset(string(topicName), int32(partitionID))
 				if err != nil {
-					responseOffset = 0 // fallback to 0
+					responseOffset, errorCode = 0, listOffsetsErrorCode(err)
 				} else {
 					responseOffset = earliestOffset
 				}
@@ -1994,7 +2004,7 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 				} else {
 					latestOffset, err := h.seaweedMQHandler.GetLatestOffset(string(topicName), int32(partitionID))
 					if err != nil {
-						responseOffset = 0 // fallback to 0
+						responseOffset, errorCode = 0, listOffsetsErrorCode(err)
 					} else {
 						responseOffset = latestOffset
 					}
@@ -2010,6 +2020,10 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 			// Ensure we never return a timestamp as offset - this was the bug!
 			if responseOffset > 1000000000 { // If offset looks like a timestamp
 				responseOffset = 0
+			}
+			if errorCode != ErrorCodeNone {
+				responseTimestamp, responseOffset = -1, -1
+				binary.BigEndian.PutUint16(response[errorCodeOffset:], uint16(errorCode))
 			}
 
 			timestampBytes := make([]byte, 8)
@@ -3936,6 +3950,15 @@ func (h *Handler) metadataTopics(requested []string) []metadataTopic {
 	return topics
 }
 
+// listOffsetsErrorCode is NOT_LEADER_OR_FOLLOWER while no broker can answer, which clients retry.
+// Offset 0 would send a consumer that starts at the latest offset back to the first message.
+func listOffsetsErrorCode(err error) int16 {
+	if isBrokerUnavailable(err) {
+		return ErrorCodeNotLeaderOrFollower
+	}
+	return ErrorCodeNone
+}
+
 // isBrokerUnavailable reports whether a topic request failed for want of a broker that can answer:
 // none is reachable, or none holds the balancer lock yet, which is NotFound.
 func isBrokerUnavailable(err error) bool {
@@ -3946,8 +3969,9 @@ func isBrokerUnavailable(err error) bool {
 	return false
 }
 
-// ensureTopicExists reports whether the named topic exists, auto-creating it
-// when missing (matching auto.create.topics.enable=true).
+// ensureTopic returns nil when the named topic exists, auto-creating it
+// when missing (matching auto.create.topics.enable=true), and otherwise why
+// it could not be created.
 //
 // TopicExists can return a transient false negative for a topic that is in fact
 // present: a broker/filer blip, or a just-created topic whose existence cache is
@@ -3955,11 +3979,6 @@ func isBrokerUnavailable(err error) bool {
 // ErrTopicAlreadyExists - which confirms the topic exists. Treating that as
 // success (rather than dropping the topic) is what keeps producers from getting
 // a spurious UNKNOWN_TOPIC_OR_PARTITION right after the topic was created.
-func (h *Handler) ensureTopicExists(topicName string, partitions int32) bool {
-	return h.ensureTopic(topicName, partitions) == nil
-}
-
-// ensureTopic is ensureTopicExists, returning why the topic could not be created.
 func (h *Handler) ensureTopic(topicName string, partitions int32) error {
 	if h.seaweedMQHandler.TopicExists(topicName) {
 		return nil
