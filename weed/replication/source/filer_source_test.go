@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
@@ -296,9 +297,13 @@ func TestDownloadFile_GzipPartialReadThenResume(t *testing.T) {
 type lookupFilerServer struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	locations []string
+	err       error
 }
 
 func (s *lookupFilerServer) LookupVolume(ctx context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
 	locationsMap := make(map[string]*filer_pb.Locations)
 	for _, vid := range req.VolumeIds {
 		if len(s.locations) == 0 {
@@ -315,14 +320,19 @@ func (s *lookupFilerServer) LookupVolume(ctx context.Context, req *filer_pb.Look
 
 func startLookupFiler(t *testing.T, locations ...string) *FilerSource {
 	t.Helper()
+	return startLookupFilerServer(t, &lookupFilerServer{locations: locations})
+}
+
+func startLookupFilerServer(t *testing.T, lookupServer *lookupFilerServer) *FilerSource {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	server := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(server, &lookupFilerServer{locations: locations})
+	filer_pb.RegisterSeaweedFilerServer(server, lookupServer)
 	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 
 	address := listener.Addr().String()
 	filerSource := &FilerSource{}
@@ -341,6 +351,29 @@ func TestLookupFileIdVolumeNotFound(t *testing.T) {
 	_, err := filerSource.LookupFileId(context.Background(), "5617,01abc")
 	if !errors.Is(err, ErrVolumeNotFound) {
 		t.Fatalf("expected ErrVolumeNotFound, got %v", err)
+	}
+}
+
+// A filer reports a volume its master does not know as an error, so only the
+// status text arrives. The master's answer must be told apart from a lookup the
+// master never answered, which says nothing about the volume.
+func TestLookupFileIdErrorFromFiler(t *testing.T) {
+	for _, tc := range []struct {
+		name, message string
+		notFound      bool
+	}{
+		{"master does not know the volume", "provider lookup failed: master volume lookup errors: volume 5617: volume id 5617 not found\nvolume 5617 not found", true},
+		{"master gave no answer", "provider lookup failed: no answer to the volume lookup: no master available\nvolume 5617 not found", false},
+		{"no answer, filer without the marker", "provider lookup failed: no master available\nvolume 5617 not found", false},
+		{"another volume", "provider lookup failed: master volume lookup errors: volume 15617: volume id 15617 not found", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filerSource := startLookupFilerServer(t, &lookupFilerServer{err: errors.New(tc.message)})
+			_, err := filerSource.LookupFileId(context.Background(), "5617,01abc")
+			if err == nil || errors.Is(err, ErrVolumeNotFound) != tc.notFound {
+				t.Fatalf("ErrVolumeNotFound: want %t, got error %v", tc.notFound, err)
+			}
+		})
 	}
 }
 
@@ -426,15 +459,17 @@ func TestReadPartPreservesReplicaFailure(t *testing.T) {
 				w.WriteHeader(tc.status)
 			}))
 			defer failed.Close()
+			failedAddr := strings.TrimPrefix(failed.URL, "http://")
+			goneAddr := strings.TrimPrefix(gone.URL, "http://")
+			// Both filers listen before the replica closes, so neither takes its freed port.
+			filerSources := []*FilerSource{
+				startLookupFiler(t, failedAddr, goneAddr),
+				startLookupFiler(t, goneAddr, failedAddr),
+			}
 			if tc.unreachable {
 				failed.Close()
 			}
-			locations := []string{strings.TrimPrefix(failed.URL, "http://"), strings.TrimPrefix(gone.URL, "http://")}
-			for _, reverse := range []bool{false, true} {
-				if reverse {
-					locations[0], locations[1] = locations[1], locations[0]
-				}
-				filerSource := startLookupFiler(t, locations...)
+			for _, filerSource := range filerSources {
 				_, _, resp, err := filerSource.ReadPart("5617,01abc", 0)
 				if err == nil || !strings.Contains(err.Error(), tc.name) {
 					t.Fatalf("expected replica failure %s, got %v", tc.name, err)

@@ -80,7 +80,7 @@ jobs:
           PY
 
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # Two commits: the PR merge commit and its base parent, so the test
@@ -101,6 +101,10 @@ jobs:
       - name: Release binary archive contract
         if: matrix.suite == 'unit'
         run: python3 -I .github/scripts/release-binary-assets-test.py
+
+      - name: Release notes contract
+        if: matrix.suite == 'unit'
+        run: bash .github/scripts/release-notes-check-test.sh
 
       - name: Runner disk is NVMe
         # A self-hosted runner whose work, temp or Go cache directory sits on a
@@ -152,7 +156,7 @@ jobs:
           fi
 
       - name: Set up Go
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: seaweed-block/go.mod
           # The self-hosted runner keeps GOCACHE/GOMODCACHE on its own disk;
@@ -195,10 +199,12 @@ jobs:
 
       - name: Test default configuration
         if: matrix.suite == 'unit'
-        # Preserve the existing scope: main/train omit the four heavy packages;
-        # ordinary PRs add each only when its direct package files are touched.
-        # Three subprocesses share this ONE runner: storage, durable plus touched
-        # master/authority, and the remaining selected packages at -p=4.
+        # When the unit job runs, a push to the default branch or a PR from a
+        # train/* branch selects every package. An ordinary PR selects each of
+        # the four heavy packages only when it touches a file directly in it; the
+        # full run tests them even when the PR touched only a dependency.
+        # Three subprocesses share this ONE runner: storage; durable, master and
+        # authority as selected; and the remaining packages at -p=4.
         env:
           EVENT: ${{ github.event_name }}
           HEAD_REF: ${{ github.head_ref }}
@@ -210,8 +216,9 @@ jobs:
           mkdir -p "$plan"
           go list ./... >"$plan/all.txt"
           mod=$(go list -m)
-          # Main pushes need no changed-path list; a shallow initial push may
-          # have no parent. Ordinary PRs use the merge commit's base parent.
+          # A push and a train PR run everything and need no changed-path list; a
+          # shallow initial push may have no parent. Ordinary PRs use the merge
+          # commit's base parent.
           : >"$plan/changed.txt"
           if [ "$EVENT" != push ] && [[ "$HEAD_REF" != train/* ]]; then
             git diff --relative --name-only --no-renames HEAD^1 HEAD -- . >"$plan/changed.txt"

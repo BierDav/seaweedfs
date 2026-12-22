@@ -160,6 +160,11 @@ func DecodeTaggedFields(data []byte) (*TaggedFields, int, error) {
 	}
 	offset += consumed
 
+	// each field takes at least a tag byte and a size byte
+	if uint64(numFields)*2 > uint64(len(data)-offset) {
+		return nil, 0, fmt.Errorf("tagged fields count %d exceeds remaining %d bytes", numFields, len(data)-offset)
+	}
+
 	fields := make([]TaggedField, numFields)
 
 	for i := uint32(0); i < numFields; i++ {
@@ -417,6 +422,13 @@ func ParseRequestHeader(data []byte) (*FlexibleVersionHeader, []byte, error) {
 
 	// Client ID handling depends on flexible version
 	isFlexible := IsFlexibleVersion(header.APIKey, header.APIVersion)
+
+	// Clients send client_id as a regular string in flexible versions too (KIP-482), so its first
+	// byte is 0, or 0xff for null. Read as a compact string that is a null client_id, and the rest
+	// of the request parses as tagged fields by chance once it is long enough.
+	if isFlexible && len(data) > offset && (data[offset] == 0 || data[offset] == 0xff) {
+		return parseRegularHeader(data)
+	}
 
 	if isFlexible {
 		// Flexible versions use compact strings

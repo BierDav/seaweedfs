@@ -93,7 +93,8 @@ type VolumeLayout struct {
 	accessLock         sync.RWMutex
 	sizeTracking       map[needle.VolumeId]*volumeSizeTracking
 	// dropped: the layout went away with its collection; late registrations must re-resolve.
-	dropped bool
+	dropped         bool
+	writableChanges *writableChanges
 }
 
 type VolumeLayoutStats struct {
@@ -601,6 +602,11 @@ func (vl *VolumeLayout) adjustActiveVolumeCount(vid needle.VolumeId, delta int64
 const maxDrainWait = 30 * time.Second
 const pendingSizeThreshold uint64 = 2 * 1024 * 1024 // 2 MB
 
+// drainQuietPeriod is two volume server pulses: a write shows up in the
+// reported size within one, so pending bytes left after two without growth
+// belong to file ids nobody is writing, such as a batch a filer dropped.
+const drainQuietPeriod = 10 * time.Second
+
 // GetPendingSize returns the estimated in-flight bytes for a volume:
 // the gap between the effective tracked size and the last heartbeat-reported size.
 func (vl *VolumeLayout) GetPendingSize(vid needle.VolumeId) uint64 {
@@ -613,13 +619,23 @@ func (vl *VolumeLayout) GetPendingSize(vid needle.VolumeId) uint64 {
 }
 
 // waitForPendingDrain polls until pending bytes for the volume decay below
-// the threshold, the timeout expires, or the context is cancelled. Since the
-// volume is already removed from the writable list, no new assigns accumulate
-// — pending only decreases via heartbeat decay.
-func (vl *VolumeLayout) waitForPendingDrain(ctx context.Context, vid needle.VolumeId) {
-	deadline := time.Now().Add(maxDrainWait)
+// the threshold, its reported size holds still for quietPeriod, the timeout
+// expires, or the context is cancelled. Since the volume is already removed
+// from the writable list, no new assigns accumulate — pending only decreases
+// via heartbeat decay.
+func (vl *VolumeLayout) waitForPendingDrain(ctx context.Context, vid needle.VolumeId, quietPeriod time.Duration) {
+	quietSince := time.Now()
+	deadline := quietSince.Add(maxDrainWait)
+	lastReported := vl.getReportedSize(vid)
 	for time.Now().Before(deadline) {
-		if vl.GetPendingSize(vid) <= pendingSizeThreshold {
+		pending := vl.GetPendingSize(vid)
+		if pending <= pendingSizeThreshold {
+			return
+		}
+		if reported := vl.getReportedSize(vid); reported != lastReported {
+			lastReported, quietSince = reported, time.Now()
+		} else if time.Since(quietSince) >= quietPeriod {
+			glog.V(1).Infof("volume %d: no writes for %v, ignoring %d pending bytes", vid, quietPeriod, pending)
 			return
 		}
 		select {
@@ -631,6 +647,15 @@ func (vl *VolumeLayout) waitForPendingDrain(ctx context.Context, vid needle.Volu
 	glog.Warningf("volume %d: %d pending bytes remain after drain timeout", vid, vl.GetPendingSize(vid))
 }
 
+func (vl *VolumeLayout) getReportedSize(vid needle.VolumeId) uint64 {
+	vl.accessLock.RLock()
+	defer vl.accessLock.RUnlock()
+	if st := vl.sizeTracking[vid]; st != nil {
+		return st.reportedSize
+	}
+	return 0
+}
+
 // DrainAndRemoveFromWritable removes the volume from the writable list
 // immediately, then waits for pending assigned bytes to decay.
 // Used by vacuum before compaction.
@@ -638,19 +663,20 @@ func (vl *VolumeLayout) DrainAndRemoveFromWritable(vid needle.VolumeId) {
 	vl.accessLock.Lock()
 	vl.removeFromWritable(vid)
 	vl.accessLock.Unlock()
-	vl.waitForPendingDrain(context.Background(), vid)
+	vl.waitForPendingDrain(context.Background(), vid, drainQuietPeriod)
 }
 
 // MarkDeleting pins a volume out of the writable list for the duration of a
 // sweep delete. DrainAndRemoveFromWritable alone is not enough here: unlike a
 // compaction the volume disappears, so a heartbeat landing mid-delete must not
 // re-add it and let a write reach a replica whose siblings are already gone.
+// For the same reason a quiet volume still gets the whole wait.
 func (vl *VolumeLayout) MarkDeleting(vid needle.VolumeId) {
 	vl.accessLock.Lock()
 	vl.deletingVolumes[vid] = struct{}{}
 	vl.removeFromWritable(vid)
 	vl.accessLock.Unlock()
-	vl.waitForPendingDrain(context.Background(), vid)
+	vl.waitForPendingDrain(context.Background(), vid, maxDrainWait)
 }
 
 func (vl *VolumeLayout) IsMarkedDeleting(vid needle.VolumeId) bool {
@@ -677,6 +703,19 @@ func (vl *VolumeLayout) isEmpty() bool {
 	defer vl.accessLock.RUnlock()
 
 	return len(vl.vid2location) == 0
+}
+
+// dropIfEmpty closes an empty layout to registrations, and reports whether this
+// call did.
+func (vl *VolumeLayout) dropIfEmpty() bool {
+	vl.accessLock.Lock()
+	defer vl.accessLock.Unlock()
+
+	if vl.dropped || len(vl.vid2location) > 0 {
+		return false
+	}
+	vl.dropped = true
+	return true
 }
 
 func (vl *VolumeLayout) ListVids() (vids []needle.VolumeId) {
@@ -963,10 +1002,10 @@ func (vl *VolumeLayout) ShouldGrowVolumesByDcAndRack(writables *[]needle.VolumeI
 	checkDcOnly := vl.rp.DiffRackCount > 0
 	for _, v := range *writables {
 		for _, dn := range vl.Lookup(v) {
-			if dn.GetDataCenter().Id() != dcId {
+			if dn.GetDataCenterId() != string(dcId) {
 				continue
 			}
-			if !checkDcOnly && dn.GetRack().Id() != rackId {
+			if !checkDcOnly && dn.GetRackId() != string(rackId) {
 				continue
 			}
 			if _, err := dn.GetVolumesById(v); err == nil {
@@ -1206,6 +1245,7 @@ func (vl *VolumeLayout) removeFromWritable(vid needle.VolumeId) bool {
 			glog.V(0).Infoln("Volume", vid, "becomes unwritable")
 			vl.writables = append(vl.writables[0:k], vl.writables[k+1:]...)
 			delete(vl.writableMembers, vid)
+			vl.noteWritable(vid, false)
 			return true
 		}
 	}
@@ -1226,6 +1266,7 @@ func (vl *VolumeLayout) setVolumeWritable(vid needle.VolumeId) bool {
 		return false
 	}
 	glog.V(1).Infoln("Volume", vid, "becomes writable")
+	vl.noteWritable(vid, true)
 	vl.writables = append(vl.writables, vid)
 	vl.writableMembers[vid] = struct{}{}
 	return true

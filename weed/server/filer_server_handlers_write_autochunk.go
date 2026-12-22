@@ -266,6 +266,44 @@ func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string
 	return conf.WormEnforced(fullPath, entry.WORMEnforcedAtTsNs), nil
 }
 
+// wormEnforcedUnder reports whether any entry below dir is write-once. Only
+// directories a WORM rule can reach are listed, from the store itself: the
+// filer's listing deletes expired entries and the directories they leave empty.
+func (fs *FilerServer) wormEnforcedUnder(ctx context.Context, dir util.FullPath) (bool, error) {
+	conf := fs.filer.FilerConf
+	if !conf.IntersectsWorm(string(dir)) {
+		return false, nil
+	}
+
+	startFileName := ""
+	for {
+		var entries []*filer.Entry
+		lastFileName, err := fs.filer.Store.ListDirectoryEntries(ctx, dir, startFileName, false, filer.PaginationSize, func(entry *filer.Entry) (bool, error) {
+			if expiresAt, ok := entry.ExpiresAt(); !ok || expiresAt.After(time.Now()) {
+				entries = append(entries, entry)
+			}
+			return true, ctx.Err()
+		})
+		if err != nil {
+			return false, err
+		}
+		for _, entry := range entries {
+			if conf.WormEnforced(string(entry.FullPath), entry.WORMEnforcedAtTsNs) {
+				return true, nil
+			}
+			if entry.IsDirectory() {
+				if enforced, err := fs.wormEnforcedUnder(ctx, entry.FullPath); err != nil || enforced {
+					return enforced, err
+				}
+			}
+		}
+		if lastFileName == "" {
+			return false, nil
+		}
+		startFileName = lastFileName
+	}
+}
+
 func (fs *FilerServer) fixFilePath(ctx context.Context, r *http.Request, fileName string) string {
 	// fix the path
 	fullPath := r.URL.Path
@@ -316,6 +354,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	var existingEntry *filer.Entry
 	var existingSnapshot *filer_pb.Entry
 	var distributedLock *cluster.LiveLock
+	// As in the gRPC create, a write that waited for a write of an ancestor
+	// makes its parents even when asked to skip them.
+	skipParents := skipCheckParentDirEntry(r)
 	// when it is an append
 	if isAppend || isOffsetWrite {
 		if fs.filer.Dlm != nil && len(fs.filer.Dlm.LockRing.GetSnapshot()) > 1 {
@@ -327,10 +368,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			}
 			defer distributedLock.Stop()
 		}
-		if fs.entryLockTable != nil {
-			pathLock := fs.entryLockTable.AcquireLock("appendEntry", util.FullPath(path), util.ExclusiveLock)
-			defer fs.entryLockTable.ReleaseLock(util.FullPath(path), pathLock)
-		}
+		unlock, waited := fs.lockEntryWrite("appendEntry", util.FullPath(path))
+		defer unlock()
+		skipParents = skipParents && !waited
 		var findErr error
 		existingEntry, findErr = fs.filer.FindEntry(ctx, util.FullPath(path))
 		if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
@@ -349,7 +389,6 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	}
 
 	inlineAppendHandled := false
-	inlineAppendConverted := false
 	if entry != nil {
 		inlineCandidate := len(entry.Content) > 0 ||
 			(isAppend && entry.FileSize == 0 && entry.Remote == nil && len(entry.HardLinkId) == 0 && len(entry.GetChunks()) == 0)
@@ -372,81 +411,84 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 				replyerr = errors.New(constants.ErrMsgAppendInlineMode)
 				return
 			}
-			if entry.FileSize > uint64(len(entry.Content)) {
-				replyerr = fmt.Errorf("inline file %q has inconsistent size: metadata=%d content=%d", path, entry.FileSize, len(entry.Content))
+			entry.Mtime = time.Now()
+			// An empty append changes no content and keeps its digests.
+			if chunkOffset > 0 {
+				entry.ClearContentDigest()
+			}
+			// The append starts at the file's size. A truncate or setstat may
+			// have changed it without rewriting the content: content past the
+			// size is cut off, and a gap after the content reads as zeros.
+			if entry.FileSize > math.MaxInt64 || chunkOffset > math.MaxInt64-int64(entry.FileSize) {
+				replyerr = fmt.Errorf("inline file %q is too large to append to: size=%d append=%d", path, entry.FileSize, chunkOffset)
 				return
 			}
-
-			entry.Mtime = time.Now()
-			entry.Md5 = nil
-			oldContentSize := int64(len(entry.Content))
+			fileSize := int64(entry.FileSize)
+			fileContent := entry.Content
+			if int64(len(fileContent)) > fileSize {
+				fileContent = fileContent[:fileSize]
+			}
 
 			switch {
+			case content != nil && (int64(len(content)) != chunkOffset || len(fileChunks) != 0):
+				replyerr = fmt.Errorf("invalid buffered inline append: size=%d offset=%d chunks=%d", len(content), chunkOffset, len(fileChunks))
+				return
+			case chunkOffset == 0 && len(fileChunks) == 0:
+				// An empty append must not migrate an inline file, even if the
+				// current threshold is disabled or lower than the file's size.
+				if int64(len(entry.Content)) == fileSize {
+					entry.Md5 = util.Md5(entry.Content)
+				}
+				newChunks = nil
+				inlineAppendHandled = true
+			case content != nil && fs.option.SaveToFilerLimit > 0 && chunkOffset < fs.option.SaveToFilerLimit-fileSize:
+				combinedContent := make([]byte, fileSize+chunkOffset)
+				copy(combinedContent, fileContent)
+				copy(combinedContent[fileSize:], content)
+				entry.Content = combinedContent
+				entry.Chunks = nil
+				entry.FileSize = uint64(len(combinedContent))
+				entry.Md5 = util.Md5(combinedContent)
+				newChunks = nil
+				inlineAppendHandled = true
 			case content != nil:
-				if int64(len(content)) != chunkOffset || len(fileChunks) != 0 {
-					replyerr = fmt.Errorf("invalid buffered inline append: size=%d offset=%d chunks=%d", len(content), chunkOffset, len(fileChunks))
+				// The file grew after the upload path chose inline buffering.
+				// Store this append as chunks, then convert the file as below.
+				if chunkSize <= 0 {
+					replyerr = fmt.Errorf("invalid chunk size %d for inline append promotion", chunkSize)
 					return
 				}
-				combinedSize := oldContentSize + int64(len(content))
-				if len(content) == 0 || (fs.option.SaveToFilerLimit > 0 && combinedSize < fs.option.SaveToFilerLimit) {
-					combinedContent := make([]byte, 0, combinedSize)
-					combinedContent = append(combinedContent, entry.Content...)
-					combinedContent = append(combinedContent, content...)
-					entry.Content = combinedContent
-					entry.Chunks = nil
-					entry.FileSize = uint64(combinedSize)
-					entry.Md5 = util.Md5(combinedContent)
-					newChunks = nil
-					inlineAppendHandled = true
-				} else {
-					// The file grew after the upload path chose inline buffering. Promote
-					// the complete current file and this append as one chunk stream.
-					combinedContent := make([]byte, 0, combinedSize)
-					combinedContent = append(combinedContent, entry.Content...)
-					combinedContent = append(combinedContent, content...)
-					fileChunks, _, chunkOffset, replyerr, _ = fs.uploadReaderToChunks(ctx, r, bytes.NewReader(combinedContent), 0, chunkSize, fileName, contentType, true, so)
-					if replyerr != nil {
-						return
-					}
-					if chunkOffset != combinedSize {
-						uncommittedChunks = fileChunks
-						replyerr = fmt.Errorf("promoted inline append size mismatch: uploaded=%d expected=%d", chunkOffset, combinedSize)
-						return
-					}
-					entry.Content = nil
-					entry.FileSize = uint64(chunkOffset)
-					newChunks = fileChunks
-					uncommittedChunks = fileChunks
-					inlineAppendHandled = true
-					inlineAppendConverted = true
+				var uploadErr error
+				fileChunks, _, chunkOffset, uploadErr, _ = fs.uploadReaderToChunks(ctx, r, bytes.NewReader(content), 0, chunkSize, fileName, contentType, true, so)
+				if uploadErr != nil {
+					replyerr = uploadErr
+					return
 				}
+				uncommittedChunks = fileChunks
+				if chunkOffset != int64(len(content)) {
+					replyerr = fmt.Errorf("promoted inline append size mismatch: uploaded=%d expected=%d", chunkOffset, len(content))
+					return
+				}
+				fallthrough
 			case len(fileChunks) > 0:
-				prefixChunks, _, prefixOffset, uploadErr, _ := fs.uploadReaderToChunks(ctx, r, bytes.NewReader(entry.Content), 0, chunkSize, fileName, contentType, true, so)
+				prefixChunks, _, prefixOffset, uploadErr, _ := fs.uploadReaderToChunks(ctx, r, bytes.NewReader(fileContent), 0, chunkSize, fileName, contentType, true, so)
 				if uploadErr != nil {
 					replyerr = uploadErr
 					return
 				}
 				uncommittedChunks = append(append([]*filer_pb.FileChunk(nil), fileChunks...), prefixChunks...)
-				if prefixOffset != oldContentSize {
-					replyerr = fmt.Errorf("converted inline content size mismatch: uploaded=%d expected=%d", prefixOffset, oldContentSize)
+				if prefixOffset != int64(len(fileContent)) {
+					replyerr = fmt.Errorf("converted inline content size mismatch: uploaded=%d expected=%d", prefixOffset, len(fileContent))
 					return
 				}
 				for _, chunk := range fileChunks {
-					chunk.Offset += oldContentSize
+					chunk.Offset += fileSize
 				}
 				newChunks = append(append([]*filer_pb.FileChunk(nil), prefixChunks...), fileChunks...)
 				entry.Content = nil
-				entry.FileSize = uint64(oldContentSize) + uint64(chunkOffset)
+				entry.FileSize = uint64(fileSize) + uint64(chunkOffset)
 				inlineAppendHandled = true
-				inlineAppendConverted = true
 				uncommittedChunks = newChunks
-			case chunkOffset == 0:
-				// An empty append must not migrate an inline file, even if the
-				// current threshold is disabled or lower than the file's size.
-				entry.FileSize = uint64(oldContentSize)
-				entry.Md5 = util.Md5(entry.Content)
-				newChunks = nil
-				inlineAppendHandled = true
 			default:
 				replyerr = fmt.Errorf("inline append has no content or uploaded chunks")
 				return
@@ -455,7 +497,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 
 		if !inlineAppendHandled {
 			entry.Mtime = time.Now()
-			entry.Md5 = nil
+			if chunkOffset > 0 {
+				entry.ClearContentDigest()
+			}
 			// New request chunks start at offset zero; append them after the
 			// existing chunk-backed file.
 			if isAppend {
@@ -498,26 +542,34 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		glog.V(0).InfofCtx(ctx, "merge chunks %s: %v", r.RequestURI, replyerr)
 		mergedChunks = newChunks
 	}
-	if inlineAppendConverted {
-		uncommittedChunks = mergedChunks
-	}
+	// Only chunks created by this request may be rolled back. A merge can
+	// retain committed chunks as well as upload new ones.
+	uncommittedChunks = append(uncommittedChunks, filer.DoMinusChunks(mergedChunks, newChunks)...)
 
 	// maybe compact entry chunks
 	unmanifested := mergedChunks
-	mergedChunks, replyerr = filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, mergedChunks)
+	var manifestChunks []*filer_pb.FileChunk
+	saveChunk := fs.saveAsChunk(ctx, so)
+	mergedChunks, replyerr = filer.MaybeManifestize(func(reader io.Reader, name string, offset int64, tsNs int64, size uint64) (*filer_pb.FileChunk, error) {
+		chunk, err := saveChunk(reader, name, offset, tsNs, size)
+		if err == nil {
+			manifestChunks = append(manifestChunks, chunk)
+		}
+		return chunk, err
+	}, fs.filer.DeleteChunksNotRecursive, mergedChunks)
 	if replyerr != nil {
 		glog.V(0).InfofCtx(ctx, "manifestize %s: %v", r.RequestURI, replyerr)
-		if inlineAppendConverted {
-			uncommittedChunks = mergedChunks
-		}
 		return
 	}
-	if inlineAppendConverted {
-		uncommittedChunks = mergedChunks
-	}
+	defer func() {
+		if replyerr != nil {
+			// A new manifest can reference committed data. Delete its blob only.
+			fs.filer.DeleteChunksNotRecursive(manifestChunks)
+		}
+	}()
 	entry.Chunks = mergedChunks
 	if isOffsetWrite {
-		entry.Md5 = nil
+		entry.ClearContentDigest()
 		entry.FileSize = entry.Size()
 	}
 
@@ -567,11 +619,12 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			return
 		}
 		existingForWrite = freshEntry
-	} else if fs.entryLockTable != nil {
+	} else {
 		// CreateEntry deletes the chunks of the entry it replaces, so concurrent
 		// overwrites must not both replace the same entry.
-		pathLock := fs.entryLockTable.AcquireLock("CreateEntry", util.FullPath(path), util.ExclusiveLock)
-		defer fs.entryLockTable.ReleaseLock(util.FullPath(path), pathLock)
+		unlock, waited := fs.lockEntryWrite("CreateEntry", util.FullPath(path))
+		defer unlock()
+		skipParents = skipParents && !waited
 	}
 
 	var dbErr error
@@ -585,7 +638,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 					Directory:                dir,
 					Entry:                    entry.ToProtoEntry(),
 					IsMoved:                  true,
-					SkipCheckParentDirectory: skipCheckParentDirEntry(r),
+					SkipCheckParentDirectory: skipParents,
 					Fsync:                    filer.SyncWrite(ctx),
 					Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
 						Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
@@ -596,7 +649,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		})
 	}
 	if !routed {
-		dbErr = fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, existingForWrite, false, false, nil, skipCheckParentDirEntry(r), so.MaxFileNameLength)
+		dbErr = fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, existingForWrite, false, false, nil, skipParents, so.MaxFileNameLength)
 	}
 	if dbErr != nil {
 		replyerr = dbErr
@@ -606,19 +659,22 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		case routed && errors.Is(dbErr, filer_pb.ErrPreconditionFailed):
 			replyerr = fmt.Errorf("entry %s changed during append; retry the request", path)
 		case routed && status.Code(dbErr) == codes.Unauthenticated:
-			// The owner refused the call before running it. A new manifest can
-			// list committed chunks, so only its own blob is deleted.
-			if !inlineAppendConverted {
-				fs.filer.DeleteChunksNotRecursive(filer.DoMinusChunks(mergedChunks, unmanifested))
-			}
+			// The owner refused the call before running it.
 		case routed:
 			// The owner may have committed before the reply was lost, and a
 			// separate local store may not hold that commit yet.
 			uncommittedChunks = nil
-		case inlineAppendConverted:
-			uncommittedChunks = fs.inlineAppendChunksNotReferenced(ctx, util.FullPath(path), mergedChunks)
+			manifestChunks = nil
+		default:
+			// A local store can return an error after committing. Keep any
+			// newly uploaded data or manifests that the stored entry references.
+			unreferenced := fs.uploadedChunksNotReferenced(ctx, util.FullPath(path), append(uncommittedChunks, manifestChunks...))
+			manifestChunks, uncommittedChunks = filer.SeparateManifestChunks(unreferenced)
 		}
 	} else {
+		// Merging also supersedes uploads made by this request; the old entry's
+		// post-commit cleanup does not know about these chunks.
+		fs.filer.DeleteUncommittedChunks(ctx, filer.DoMinusChunks(uncommittedChunks, unmanifested))
 		uncommittedChunks = nil
 	}
 	return
@@ -640,26 +696,59 @@ func cloneEntryForAppend(entry *filer.Entry) *filer.Entry {
 	return cloned
 }
 
-func (fs *FilerServer) inlineAppendChunksNotReferenced(ctx context.Context, path util.FullPath, chunks []*filer_pb.FileChunk) []*filer_pb.FileChunk {
+// uploadVerifications caps the lookups that a stalled store can hold on to.
+var uploadVerifications = make(chan struct{}, 32)
+
+func (fs *FilerServer) uploadedChunksNotReferenced(ctx context.Context, path util.FullPath, chunks []*filer_pb.FileChunk) []*filer_pb.FileChunk {
+	if len(chunks) == 0 {
+		return nil
+	}
 	verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
-	entry, err := fs.filer.FindEntry(verifyCtx, path)
+	type lookupResult struct {
+		entry *filer.Entry
+		err   error
+	}
+	// The store lookup ignores cancellation, so the deadline is kept here.
+	found := make(chan lookupResult, 1)
+	var lookup lookupResult
+	select {
+	case uploadVerifications <- struct{}{}:
+		go func() {
+			defer func() { <-uploadVerifications }()
+			entry, err := fs.filer.FindEntryWithoutRemoteFetch(verifyCtx, path)
+			found <- lookupResult{entry, err}
+		}()
+		select {
+		case lookup = <-found:
+		case <-verifyCtx.Done():
+			lookup.err = verifyCtx.Err()
+		}
+	case <-verifyCtx.Done():
+		lookup.err = verifyCtx.Err()
+	}
+	entry, err := lookup.entry, lookup.err
 	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-		glog.V(0).InfofCtx(verifyCtx, "cannot verify inline append chunks for %s after metadata write failure: %v; retaining them", path, err)
+		glog.V(0).InfofCtx(verifyCtx, "cannot verify uploaded chunks for %s after metadata write failure: %v; retaining them", path, err)
 		return nil
 	}
 
 	referenced := make(map[string]struct{})
 	if entry != nil {
-		for _, chunk := range entry.GetChunks() {
-			referenced[chunk.GetFileIdString()] = struct{}{}
+		data, manifests, resolveErr := filer.ResolveChunkManifest(verifyCtx, fs.lookupFileId, entry.GetChunks(), 0, math.MaxInt64, fs.filer.MasterClient, false)
+		if resolveErr != nil {
+			glog.V(0).InfofCtx(verifyCtx, "cannot resolve chunks for %s after metadata write failure: %v; retaining them", path, resolveErr)
+			return nil
+		}
+		for _, chunk := range append(data, manifests...) {
+			referenced[filer.ChunkIdentity(chunk.GetFileIdString())] = struct{}{}
 		}
 	}
 
 	var unreferenced []*filer_pb.FileChunk
 	for _, chunk := range chunks {
-		if _, found := referenced[chunk.GetFileIdString()]; !found {
+		if _, found := referenced[filer.ChunkIdentity(chunk.GetFileIdString())]; !found {
 			unreferenced = append(unreferenced, chunk)
 		}
 	}
@@ -732,6 +821,8 @@ func (fs *FilerServer) mkdir(ctx context.Context, w http.ResponseWriter, r *http
 		path = path[:len(path)-1]
 	}
 
+	unlock, _ := fs.lockEntryWrite("mkdir", util.FullPath(path))
+	defer unlock()
 	existingEntry, err := fs.filer.FindEntry(ctx, util.FullPath(path))
 	if err == nil && existingEntry != nil {
 		replyerr = fmt.Errorf("dir %s already exists", path)

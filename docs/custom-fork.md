@@ -5,29 +5,21 @@
 
 - `directory-update` and `superseded-updates` fix `weed filer.backup` writing
   to a local mirror (no longer deployed).
-- `remote-sync-orphans` is upstream's #13765, not yet in a release:
-  `filer.remote.sync` deletes the remote copy of a file deleted while its
-  upload was in flight. Without it the copy stays on the remote for good, and
-  the filer's lazy remote lookup brings the deleted file back. Drop the patch
-  (and its tests in `custom-release.yml`) once a release contains it.
-- `remote-sync-unstamped-deletes` covers what #13765 left: a delete still
-  kept the remote copy when the upload's stamp was refused (an empty file, or
-  an entry rewritten while its upload was in flight and then deleted), when
-  the delete went through the other filer before the stamp reached it, and
-  when the remote reported a later LastModified for the same bytes (rclone
-  serve s3 writing back to Google Drive). Git's lock files hit all of these,
-  and the lazy lookup brought them back as root-owned ghosts that refused
-  pushes (2026-12-15). Submitted upstream (seaweedfs/seaweedfs#13955); drop
-  the patch once a release contains it. Its tests are in `.fork-kit.toml`;
-  `custom-release.yml` does not run them yet (adding them needs a token with
-  the `workflow` scope).
+- `mq-kafka-*` make `weed mq.kafka.gateway` usable as Sentry's Kafka: it
+  follows the live brokers when one is lost, carries messages above 1 MB,
+  creates many topics at once, honors `-port` and `-default-partitions`, and
+  runs without a Schema
+  Registry. All are offered upstream; drop each once a release contains it.
+
+The two `filer.remote.sync` patches are gone since 4.59, which contains them
+(#13765 and #13955).
 
 Every push to `patched` tests the patches, builds `weed` for amd64 and arm64
 and publishes `ghcr.io/bierdav/seaweedfs:<release>-custom.<n>` on the upstream
 runtime image `chrislusf/seaweedfs:<release>` (`custom-release.yml`).
 `<release>` is the newest SeaweedFS release merged into `patched`. The cluster
-pins the image by digest in selfhosted-platform: the `seaweedfs-remote-sync`
-Deployment in `manifests/cluster-services/gdrive-s3.yaml`. Older images remain
+pins the image by digest in selfhosted-platform: the message brokers and the
+Kafka gateway in `manifests/sentry/`. Older images remain
 at `ghcr.io/bierdav/seaweedfs-backup`.
 
 ## Keeping up with upstream

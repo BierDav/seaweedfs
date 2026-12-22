@@ -192,7 +192,8 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 				// From here the commit creates the table, writing its metadata
 				// file before the create that authorizes it. The gate takes a
 				// metadata file's location, as that create passes it.
-				if authErr := s.authorizeCreateTable(authCtx, bucketARN, namespace, tableName, identityName, location+"/metadata/v1.metadata.json"); authErr != nil {
+				namespaceCreatedAt, authErr := s.authorizeCreateTable(authCtx, bucketARN, namespace, tableName, identityName, location+"/metadata/v1.metadata.json")
+				if authErr != nil {
 					writeManagerError(w, authErr)
 					return
 				}
@@ -229,7 +230,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 
 				repairManifests(location)
 
-				result, reqErr := s.finalizeCreateOnCommit(r.Context(), createOnCommitInput{
+				result, reqErr := s.finalizeCreateOnCommit(s3tables.WithNamespaceCreatedAt(r.Context(), namespaceCreatedAt), createOnCommitInput{
 					bucketARN:         bucketARN,
 					markerBucket:      bucketName,
 					namespace:         namespace,
@@ -264,7 +265,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		location := tableLocation(getResp, bucketName, namespace, tableName)
+		location := s3tables.TableLocation(getResp, bucketName, namespace, tableName)
 		locBucket, locPath, locErr := parseS3Location(location)
 		if locErr != nil {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Invalid table location: "+locErr.Error())
@@ -303,10 +304,10 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if tableUUID == uuid.Nil {
-			tableUUID = generatedLegacyUUID
+			tableUUID = legacyTableUUID(location)
 		}
 		if currentMetadata == nil {
-			currentMetadata, err = newTableMetadata(tableUUID, location, nil, nil, nil, nil)
+			currentMetadata, err = newTableMetadata(tableUUID, location, legacyTableSchema(getResp), nil, nil, nil)
 			if err != nil {
 				glog.Errorf("Iceberg: CommitTable placeholder metadata for %s: %v", tableName, err)
 				writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to build current metadata")
@@ -432,7 +433,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 				sleepBeforeCommitRetry(attempt)
 				continue
 			}
-			writeError(w, http.StatusConflict, "CommitFailedException", "Version token mismatch")
+			writeError(w, http.StatusConflict, "CommitFailedException", commitConflictMessage(err))
 			return
 		}
 
