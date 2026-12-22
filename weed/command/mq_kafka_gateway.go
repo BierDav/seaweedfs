@@ -34,7 +34,7 @@ func init() {
 	mqKafkaGatewayOptions.pprofPort = cmdMqKafkaGateway.Flag.Int("port.pprof", 0, "HTTP profiling port (0 to disable)")
 	mqKafkaGatewayOptions.master = cmdMqKafkaGateway.Flag.String("master", "localhost:9333", "comma-separated SeaweedFS master servers")
 	mqKafkaGatewayOptions.filerGroup = cmdMqKafkaGateway.Flag.String("filerGroup", "", "filer group name")
-	mqKafkaGatewayOptions.schemaRegistryURL = cmdMqKafkaGateway.Flag.String("schema-registry-url", "", "Schema Registry URL for schema management; without it messages are stored as plain bytes")
+	mqKafkaGatewayOptions.schemaRegistryURL = cmdMqKafkaGateway.Flag.String("schema-registry-url", "", "Schema Registry URL for schema management; without it messages are stored as plain bytes. Do not change it for a topic that has messages.")
 	mqKafkaGatewayOptions.defaultPartitions = cmdMqKafkaGateway.Flag.Int("default-partitions", 4, "Default number of partitions for auto-created topics")
 }
 
@@ -52,8 +52,9 @@ Options:
                        Use 0.0.0.0 to bind to all interfaces while advertising specific IP
   -port                Listen port (default: 9092)
   -default-partitions  Default number of partitions for auto-created topics (default: 4)
-  -schema-registry-url Schema Registry URL. With it, a topic is created only when the registry
-                       has its schema; without it, messages are stored as plain bytes.
+  -schema-registry-url Schema Registry URL. With it, messages in the registry's wire format are
+                       decoded and stored as structured records; without it, every message is
+                       stored as plain bytes. Do not change this for a topic that has messages.
 
 Examples:
   weed mq.kafka.gateway -port=9092 -master=localhost:9333
@@ -83,7 +84,7 @@ func runMqKafkaGateway(cmd *Command, args []string) bool {
 	}
 
 	// Construct listen address from bind IP and port
-	listenAddr := fmt.Sprintf("%s:%d", bindIP, *mqKafkaGatewayOptions.port)
+	listenAddr := util.JoinHostPort(bindIP, *mqKafkaGatewayOptions.port)
 
 	// Set advertised host for Kafka protocol handler
 	if err := os.Setenv("KAFKA_ADVERTISED_HOST", *mqKafkaGatewayOptions.ip); err != nil {
@@ -102,8 +103,8 @@ func runMqKafkaGateway(cmd *Command, args []string) bool {
 
 	// Show bind vs advertised addresses for clarity
 	if bindIP != *mqKafkaGatewayOptions.ip {
-		glog.V(0).Infof("Starting MQ Kafka Gateway: binding to %s, advertising %s:%d to clients",
-			listenAddr, *mqKafkaGatewayOptions.ip, *mqKafkaGatewayOptions.port)
+		glog.V(0).Infof("Starting MQ Kafka Gateway: binding to %s, advertising %s to clients",
+			listenAddr, util.JoinHostPort(*mqKafkaGatewayOptions.ip, *mqKafkaGatewayOptions.port))
 	} else {
 		glog.V(0).Infof("Starting MQ Kafka Gateway on %s", listenAddr)
 	}

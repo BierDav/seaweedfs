@@ -9,6 +9,8 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // topicBroker knows every topic with the given partition count.
@@ -108,5 +110,20 @@ func TestNoBrokerGivesNoPartitionCountAndALostLeader(t *testing.T) {
 	}
 	if _, err := h.GetStoredRecords(context.Background(), "events", 0, 0, 1); !errors.Is(err, ErrNotLeaderOrFollower) {
 		t.Fatalf("got %v, want ErrNotLeaderOrFollower", err)
+	}
+}
+
+// A topic whose brokers are gone is not an empty topic: its offsets are unknown.
+func TestOffsetsAreUnknownWithoutABroker(t *testing.T) {
+	address, stop := startTopicBroker(t, 1)
+	stop()
+	h := newDirectoryTestHandler(t, newBrokerDirectory([]string{address}))
+	for name, lookup := range map[string]func(string, int32) (int64, error){"earliest": h.GetEarliestOffset, "latest": h.GetLatestOffset} {
+		offset, err := lookup("events", 0)
+		if err == nil {
+			t.Errorf("%s: got offset %d and no error", name, offset)
+		} else if code := status.Code(err); code != codes.Unavailable && code != codes.DeadlineExceeded {
+			t.Errorf("%s: got %v with code %v, want the broker's unavailability", name, err, code)
+		}
 	}
 }
