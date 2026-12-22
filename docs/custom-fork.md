@@ -10,6 +10,8 @@
   creates many topics at once, honors `-port` and `-default-partitions`,
   answers with valid append times, keeps idle connections open for 10 minutes
   and runs without a Schema Registry. All are offered upstream; drop each once a release contains it.
+- `log-buffer-small-windows` cuts the memory of a message broker with many
+  quiet partitions to about a quarter. Offered upstream as well.
 
 The two `filer.remote.sync` patches are gone since 4.59, which contains them
 (#13765 and #13955).
