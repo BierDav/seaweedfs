@@ -20,6 +20,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -423,8 +424,9 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 		readVersionFiles:      req.userMetadata != nil,
 	}
 
-	// Special case: when maxKeys = 0, return empty results immediately with IsTruncated=false
-	if maxKeys == 0 {
+	// Special case: when maxKeys = 0, return empty results immediately with IsTruncated=false.
+	// No key has a "." or ".." directory, and the filer would resolve one out of the bucket.
+	if maxKeys == 0 || util.FullPath(originalPrefix[:strings.LastIndex(originalPrefix, "/")+1]).HasDotSegment() {
 		response = ListBucketResult{
 			Name:           bucket,
 			Prefix:         originalPrefix,
@@ -988,6 +990,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 			} else {
 				// start next loop
 				marker = nextMarker
+				cursor.resumesOwnPass = true
 			}
 		}
 
@@ -1034,6 +1037,11 @@ type ListingCursor struct {
 	maxKeys               uint16
 	isTruncated           bool
 	prefixEndsOnDelimiter bool
+	// resumesOwnPass marks a pass that starts from the last key a completed,
+	// untruncated pass of the same page emitted. That pass already flushed every
+	// directory whose "<name>/" block sorts past the key, so the marker-candidate
+	// lookups would only find blocks it emitted; they are skipped.
+	resumesOwnPass bool
 	// hideDeletedPrefixes turns on the dirHoldsOnlyHiddenEntries probe, which only has
 	// something to find once a bucket has version history to leave behind.
 	hideDeletedPrefixes bool
@@ -1269,11 +1277,13 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 		}
 		// A prefix object's plain key is emitted at the name position or not at
 		// all; the block emits only its "<name>/" fold, so the callback sees a
-		// plain directory.
+		// plain directory: without the mark, and without the chunks an unmarked
+		// prefix object is recognized by.
 		emitEntry := e
 		if e.IsPrefixObject() {
 			emitEntry = proto.Clone(e).(*filer_pb.Entry)
 			delete(emitEntry.Extended, s3_constants.SeaweedFSPrefixObject)
+			emitEntry.Chunks = nil
 		}
 		isKeyObject := e.IsDirectoryKeyObject() && !e.IsPrefixObject()
 		if delimiter != "/" || cursor.prefixEndsOnDelimiter {
@@ -1364,14 +1374,15 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 	// Look up candidate directory prefixes that could have their "<name>/" block
 	// sort past the marker or contain the marker, and queue them into pendingDirs.
 	// Only direct children belong here; recursion handles the rest of the marker.
-	if marker != "" {
+	// A remote mount has nothing to add: what it holds at a name is a file.
+	if marker != "" && !cursor.resumesOwnPass {
 		markerName, _, _ := strings.Cut(marker, "/")
 		for i := 1; i <= len(markerName); i++ {
 			if i == len(markerName) || markerName[i] <= '/' {
 				candidate := markerName[:i]
 				blockKey := candidate + "/"
-				if strings.HasPrefix(candidate, prefix) && (blockKey > marker || strings.HasPrefix(marker, blockKey)) {
-					resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: candidate})
+				if strings.HasPrefix(candidate, prefix) && (blockKey > marker || strings.HasPrefix(marker, blockKey)) && !util.FullPath(candidate).HasDotSegment() {
+					resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: candidate, SkipRemoteFetch: true})
 					if errors.Is(lookupErr, filer_pb.ErrNotFound) {
 						continue
 					}
@@ -1408,7 +1419,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 		// listing every sibling it prefixes, which a SQL store answers by scanning
 		// the rest of the directory.
 		if cursor.prefixEndsOnDelimiter && prefix != "" && startName == "" {
-			if resp, lookupErr := client.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: prefix}); lookupErr == nil && resp.GetEntry() != nil {
+			if resp, lookupErr := client.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: prefix, SkipRemoteFetch: true}); lookupErr == nil && resp.GetEntry() != nil {
 				stream = &listWindow{entries: []*filer_pb.Entry{resp.Entry}}
 			}
 		}

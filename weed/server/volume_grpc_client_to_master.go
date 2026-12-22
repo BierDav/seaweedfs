@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/server/constants"
+	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -80,6 +83,122 @@ func (vs *VolumeServer) refreshLeaderFromPeers(lost pb.ServerAddress, timeout ti
 	}
 	vs.setCurrentMaster(leader)
 	return leader
+}
+
+// silentMasterSkip is how long the heartbeat loop asks the other masters for
+// the leader instead of dialing a master it left because it stopped
+// answering: one master silence period. Until they elect a new leader the
+// followers still name the stopped one, and their election timeout (10s by
+// default) started when they last heard from it, before this server noticed.
+var silentMasterSkip = 3 * constants.MasterPulsePeriod
+
+// leftSilentMaster starts the skip of master, which a heartbeat stream just
+// left because it stopped answering. Each such master keeps its own skip, so
+// one more going silent does not end the skip of an earlier one; skips that
+// are over are dropped.
+func (vs *VolumeServer) leftSilentMaster(master pb.ServerAddress) {
+	now := time.Now()
+	for m, until := range vs.silentMasters {
+		if !now.Before(until) {
+			delete(vs.silentMasters, m)
+		}
+	}
+	if vs.silentMasters == nil {
+		vs.silentMasters = make(map[string]time.Time)
+	}
+	vs.silentMasters[master.ToHttpAddress()] = now.Add(silentMasterSkip)
+}
+
+// skippedSilentMasters returns the masters heartbeat streams left because
+// they stopped answering whose skips last, while some other master remains
+// to ask, or nil.
+func (vs *VolumeServer) skippedSilentMasters() []pb.ServerAddress {
+	now := time.Now()
+	var skipped []pb.ServerAddress
+	for m, until := range vs.silentMasters {
+		if now.Before(until) {
+			skipped = append(skipped, pb.ServerAddress(m))
+		}
+	}
+	if len(skipped) == 0 || len(mastersOtherThan(vs.SeedMasterNodes, skipped)) == 0 {
+		return nil
+	}
+	return skipped
+}
+
+// skipsSilentMaster reports whether target is one of them.
+func (vs *VolumeServer) skipsSilentMaster(target pb.ServerAddress) bool {
+	return slices.ContainsFunc(vs.skippedSilentMasters(), target.Equals)
+}
+
+// skippingSilentMasters reports whether the skip of any master left for
+// silence lasts, whether or not every master is skipped, so that none is.
+func (vs *VolumeServer) skippingSilentMasters() bool {
+	now := time.Now()
+	for _, until := range vs.silentMasters {
+		if now.Before(until) {
+			return true
+		}
+	}
+	return false
+}
+
+// askAboutSilentMaster stands in for a heartbeat to a master a stream just
+// left because it stopped answering: dialing it again would only wait out
+// another timeout. It returns the leader the other masters name, for the loop
+// to dial next; while they still name a silent one, or none, it gives them a
+// second.
+func (vs *VolumeServer) askAboutSilentMaster() pb.ServerAddress {
+	if leader := vs.leaderOtherThan("", vs.pulsePeriod); leader != "" {
+		return leader
+	}
+	time.Sleep(time.Second)
+	return ""
+}
+
+// leaderOtherThan asks the masters that are not skipped who leads, last
+// last, passing over answers that name a master skipped by the time they
+// come, and publishes and returns the first other leader named. The skips are
+// checked as each answer comes, since one can run out during the lookup,
+// leaving that master eligible and the others skipped again. Each master gets
+// its share of what is left of timeout, so one that takes the call and never
+// answers does not keep the rest unasked. Without a leader it publishes none,
+// as refreshLeaderFromPeers does without an answer.
+func (vs *VolumeServer) leaderOtherThan(last pb.ServerAddress, timeout time.Duration) pb.ServerAddress {
+	peers := mastersAskingLast(mastersOtherThan(vs.SeedMasterNodes, vs.skippedSilentMasters()), last)
+	deadline := time.Now().Add(timeout)
+	for i, peer := range peers {
+		left := time.Until(deadline)
+		if left <= 0 {
+			break
+		}
+		// A master asked because every master was skipped is skipped again
+		// once another's skip runs out: asking it would only use up the
+		// time left.
+		if vs.skipsSilentMaster(peer) {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), left/time.Duration(len(peers)-i))
+		leader, err := operation.LookupRaftLeaderMaster(ctx, []pb.ServerAddress{peer}, vs.grpcDialOption)
+		cancel()
+		if err == nil && !vs.skipsSilentMaster(leader) {
+			vs.setCurrentMaster(leader)
+			return leader
+		}
+	}
+	vs.setCurrentMaster("")
+	return ""
+}
+
+// mastersOtherThan returns masters without the entries equal to one excluded.
+func mastersOtherThan(masters, excluded []pb.ServerAddress) []pb.ServerAddress {
+	var others []pb.ServerAddress
+	for _, m := range masters {
+		if !slices.ContainsFunc(excluded, m.Equals) {
+			others = append(others, m)
+		}
+	}
+	return others
 }
 
 // mastersAskingLast returns masters with every entry equal to last moved to
@@ -210,6 +329,9 @@ func (vs *VolumeServer) heartbeat() {
 // the stream or the peer refresh named — "" when neither did — with the
 // running duplicate-UUID retry count.
 func (vs *VolumeServer) heartbeatOnce(target pb.ServerAddress, grpcDialOption grpc.DialOption, duplicateRetryCount int) (named pb.ServerAddress, retryCount int) {
+	if vs.skipsSilentMaster(target) {
+		return vs.askAboutSilentMaster(), duplicateRetryCount
+	}
 	newLeader, err := vs.doHeartbeatWithRetry(target, grpcDialOption, vs.pulsePeriod, duplicateRetryCount)
 	if err == nil {
 		// Successful connection, reset retry count
@@ -217,6 +339,19 @@ func (vs *VolumeServer) heartbeatOnce(target pb.ServerAddress, grpcDialOption gr
 	}
 
 	glog.V(0).Infof("heartbeat to %s error: %v", target, err)
+	if errors.Is(err, errMasterSilent) {
+		// Followers that have not seen the election yet still name it.
+		vs.leftSilentMaster(target)
+		// Lookups stop going to it now, not only once the lookup below has
+		// had the answers, which can take a whole pulse; also when every
+		// master is skipped, so that none is and the lookup asks it too.
+		if vs.getCurrentMaster().Equals(target) {
+			vs.setCurrentMaster("")
+		}
+		if vs.skipsSilentMaster(target) {
+			glog.V(0).Infof("heartbeat asks the other masters for the leader instead of %s for %v", target, silentMasterSkip)
+		}
+	}
 
 	var leader pb.ServerAddress
 	retryCount = duplicateRetryCount
@@ -233,7 +368,16 @@ func (vs *VolumeServer) heartbeatOnce(target pb.ServerAddress, grpcDialOption gr
 		// adding to it.
 		retryAt := time.Now().Add(vs.pulsePeriod)
 		lostRecently := time.Since(time.Unix(0, vs.leaderLostAt.Load())) < vs.pulsePeriod
-		leader = vs.refreshLeaderFromPeers(target, vs.pulsePeriod)
+		if vs.skippingSilentMasters() {
+			// Asked at all, a master that stopped answering would hold the
+			// lookup until it times out, and the others' answers can still
+			// name it, whichever master this stream was to. With every
+			// master skipped all are asked, but a skip running out during
+			// the lookup makes the others skipped again.
+			leader = vs.leaderOtherThan(target, vs.pulsePeriod)
+		} else {
+			leader = vs.refreshLeaderFromPeers(target, vs.pulsePeriod)
+		}
 		wait := time.Until(retryAt)
 		if wait > time.Second && (vs.getCurrentMaster() != "" || !vs.confirmedLeaderOnce.Load() || lostRecently) {
 			// A leader just named by the refresh usually accepts the
@@ -266,10 +410,49 @@ func (vs *VolumeServer) StopHeartbeat() (isAlreadyStopping bool) {
 	return false
 }
 
+// errMasterSilent ends a heartbeat stream whose master stopped answering.
+var errMasterSilent = errors.New("master stopped answering heartbeats")
+
+// heartbeatCollectLimit is how long a heartbeat held up by a slow disk still
+// counts as a live server. Past it the server goes silent, so the master drops
+// one whose disk answers nothing.
+const heartbeatCollectLimit = 2 * time.Minute
+
+// collectKeptAlive runs collect, which waits on volume and disk locks, and
+// calls keepalive every period until it returns or limit has passed: the
+// master drops a server it has not heard from for three pulses.
+func collectKeptAlive(period, limit time.Duration, state *storage.State, keepalive func() error, collect func() *master_pb.Heartbeat) (*master_pb.Heartbeat, error) {
+	collected := make(chan *master_pb.Heartbeat, 1)
+	go func() { collected <- collect() }()
+	ticker := time.NewTicker(period)
+	defer ticker.Stop()
+	expired := time.NewTimer(limit)
+	defer expired.Stop()
+	ticks := ticker.C
+	var err error
+	for {
+		select {
+		case heartbeat := <-collected:
+			// Read again, so as not to undo what a keepalive told meanwhile.
+			if heartbeat.GetState() != nil {
+				heartbeat.State = state.Proto()
+			}
+			return heartbeat, err
+		case <-ticks:
+			if err = keepalive(); err != nil {
+				ticks = nil
+			}
+		case <-expired.C:
+			glog.Warningf("heartbeat still being collected after %v, going silent until it is", limit)
+			ticks = nil
+		}
+	}
+}
+
 func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grpcDialOption grpc.DialOption, sleepInterval time.Duration, duplicateRetryCount int) (newLeader pb.ServerAddress, err error) {
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
 
 	grpcConnection, err := pb.GrpcDial(ctx, masterAddress.ToGrpcAddress(), false, grpcDialOption)
 	if err != nil {
@@ -285,15 +468,37 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 	}
 	glog.V(0).Infof("Heartbeat to: %v", masterAddress)
 
+	// A master that stops answering without closing the connection (a stopped
+	// process, a hung host) would hold the stream until gRPC keepalive gives
+	// up on the connection, more than a minute later. Any master answers the
+	// first heartbeat before it applies the volume list that heartbeat
+	// carries, so the answer is timed from when that heartbeat goes out;
+	// after that the stream is timed only while the master pulses it
+	// (pulse_period_ms), and only while waiting for a message, not while
+	// handling one.
+	var silenceTimeout atomic.Int64
+	silenceTimeout.Store(int64(3 * sleepInterval))
+	silence := time.AfterFunc(time.Hour, func() {
+		cancel(fmt.Errorf("%w: no answer from %s for %v", errMasterSilent, masterAddress, time.Duration(silenceTimeout.Load())))
+	})
+	silence.Stop() // armed below, before the first heartbeat goes out
+	defer silence.Stop()
+	defer func() {
+		// Either side of the stream can be the one to fail first.
+		if cause := context.Cause(ctx); err != nil && errors.Is(cause, errMasterSilent) {
+			err = cause
+		}
+	}()
+
 	doneChan := make(chan error, 1)
 	// The receiver asks for a fresh heartbeat here rather than sending it,
 	// since a gRPC stream allows only one sender at a time.
 	resendChan := make(chan struct{}, 1)
 
-	var registered atomic.Bool
+	var registered, redirected atomic.Bool
 	recvDone := make(chan struct{})
 	defer func() {
-		cancel()
+		cancel(nil)
 		<-recvDone
 		if registered.Load() {
 			vs.leaderLostAt.Store(time.Now().UnixNano())
@@ -302,11 +507,20 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 
 	go func() {
 		defer close(recvDone)
+		var timeout time.Duration // set once the master says it pulses
 		for {
+			if timeout > 0 {
+				silence.Reset(timeout)
+			}
 			in, err := stream.Recv()
+			silence.Stop()
 			if err != nil {
 				doneChan <- err
 				return
+			}
+			if period := in.GetPulsePeriodMs(); period > 0 {
+				timeout = 3 * time.Duration(period) * time.Millisecond
+				silenceTimeout.Store(int64(timeout))
 			}
 			// A reply names the leader or comes from it, so it settles where
 			// lookups go before anything else on the reply is handled: a
@@ -318,8 +532,15 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 				// reconnects.
 				leader := pb.ServerAddress(in.GetLeader())
 				if !masterAddress.Equals(leader) {
+					redirected.Store(true)
 					glog.V(0).Infof("Volume Server found a new master newLeader: %v instead of %v", leader, masterAddress)
-					vs.setCurrentMaster(leader)
+					// A follower that has not seen the election yet can still
+					// name the master just left for silence; the loop asks
+					// about that one instead of dialing it, so lookups must
+					// not go there either.
+					if !vs.skipsSilentMaster(leader) {
+						vs.setCurrentMaster(leader)
+					}
 					newLeader = leader
 					doneChan <- nil
 					return
@@ -391,12 +612,46 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 	// whether it understands digests, so start from the whole list.
 	vs.store.ResetVolumeReporting()
 
-	if err = stream.Send(vs.store.CollectHeartbeat()); err != nil {
+	heartbeat := vs.store.CollectHeartbeat()
+	// Collecting can take a while on a large store, and is not the master's
+	// silence. Armed before the heartbeat goes out, so before any answer.
+	silence.Reset(3 * sleepInterval)
+	if err = stream.Send(heartbeat); err != nil {
 		glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
 		return "", err
 	}
 
-	if err = stream.Send(vs.store.CollectErasureCodingHeartbeat()); err != nil {
+	dataCenter := vs.store.GetDataCenter()
+	rack := vs.store.GetRack()
+	ip := vs.store.Ip
+	port := uint32(vs.store.Port)
+	sendCollected := func(collect func() *master_pb.Heartbeat) error {
+		heartbeat, err := collectKeptAlive(sleepInterval, heartbeatCollectLimit, vs.store.State, func() error {
+			// A master that named another leader can win the election next, and
+			// must not register the server from a heartbeat without its id or
+			// gRPC port.
+			if !registered.Load() || redirected.Load() {
+				return nil
+			}
+			select {
+			case <-vs.stopChan: // leaving, so let the master drop the server
+				return nil
+			default:
+			}
+			return stream.Send(&master_pb.Heartbeat{
+				Ip:         ip,
+				Port:       port,
+				DataCenter: dataCenter,
+				Rack:       rack,
+				State:      vs.store.State.Proto(),
+			})
+		}, collect)
+		if err != nil {
+			return err
+		}
+		return stream.Send(heartbeat)
+	}
+	if err = sendCollected(vs.store.CollectErasureCodingHeartbeat); err != nil {
 		glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
 		return "", err
 	}
@@ -405,13 +660,29 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 	defer volumeTickChan.Stop()
 	ecShardTickChan := time.NewTicker(17 * sleepInterval)
 	defer ecShardTickChan.Stop()
-	dataCenter := vs.store.GetDataCenter()
-	rack := vs.store.GetRack()
-	ip := vs.store.Ip
-	port := uint32(vs.store.Port)
+	sendDeletedVolumes := func(first *master_pb.VolumeShortInformationMessage) error {
+		volumes := util.DrainChannel(vs.store.DeletedVolumesChan, first)
+		deltaBeat := &master_pb.Heartbeat{
+			Ip:             ip,
+			Port:           port,
+			DataCenter:     dataCenter,
+			Rack:           rack,
+			DeletedVolumes: volumes,
+		}
+		for _, v := range volumes {
+			glog.V(0).Infof("volume server %s:%d deletes volume %d", vs.store.Ip, vs.store.Port, v.Id)
+		}
+		if err := stream.Send(deltaBeat); err != nil {
+			glog.V(0).Infof("Volume Server Failed to update to master %s: %v", masterAddress, err)
+			return err
+		}
+		return nil
+	}
 	for {
 		select {
-		case stateMessage := <-vs.store.StateUpdateChan:
+		case <-vs.store.StateUpdateChan:
+			// The queued state can be older than what a keepalive told.
+			stateMessage := vs.store.State.Proto()
 			stateBeat := &master_pb.Heartbeat{
 				Ip:         ip,
 				Port:       port,
@@ -426,6 +697,19 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 			}
 		case first := <-vs.store.NewVolumesChan:
 			volumes := util.DrainChannel(vs.store.NewVolumesChan, first)
+			// The master removes by volume id, so the removal of a replaced volume,
+			// queued before its replacement, must not arrive after it.
+			select {
+			case deleted := <-vs.store.DeletedVolumesChan:
+				if err = sendDeletedVolumes(deleted); err != nil {
+					return "", err
+				}
+			default:
+			}
+			volumes = vs.store.DropUnreportedVolumes(volumes)
+			if len(volumes) == 0 {
+				continue
+			}
 			deltaBeat := &master_pb.Heartbeat{
 				Ip:         ip,
 				Port:       port,
@@ -458,19 +742,7 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 				return "", err
 			}
 		case first := <-vs.store.DeletedVolumesChan:
-			volumes := util.DrainChannel(vs.store.DeletedVolumesChan, first)
-			deltaBeat := &master_pb.Heartbeat{
-				Ip:             ip,
-				Port:           port,
-				DataCenter:     dataCenter,
-				Rack:           rack,
-				DeletedVolumes: volumes,
-			}
-			for _, v := range volumes {
-				glog.V(0).Infof("volume server %s:%d deletes volume %d", vs.store.Ip, vs.store.Port, v.Id)
-			}
-			if err = stream.Send(deltaBeat); err != nil {
-				glog.V(0).Infof("Volume Server Failed to update to master %s: %v", masterAddress, err)
+			if err = sendDeletedVolumes(first); err != nil {
 				return "", err
 			}
 		case first := <-vs.store.DeletedEcShardsChan:
@@ -491,14 +763,16 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 				return "", err
 			}
 		case <-resendChan:
-			if err = stream.Send(vs.store.CollectHeartbeat()); err != nil {
+			if err = sendCollected(vs.store.CollectHeartbeat); err != nil {
 				glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
 				return "", err
 			}
 		case <-volumeTickChan.C:
 			glog.V(4).Infof("volume server %s:%d heartbeat", vs.store.Ip, vs.store.Port)
-			vs.store.MaybeAdjustVolumeMax()
-			if err = stream.Send(vs.store.CollectHeartbeat()); err != nil {
+			if err = sendCollected(func() *master_pb.Heartbeat {
+				vs.store.MaybeAdjustVolumeMax()
+				return vs.store.CollectHeartbeat()
+			}); err != nil {
 				glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
 				return "", err
 			}
@@ -510,7 +784,7 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 					vs.store.CheckMountedEcShards()
 				}()
 			}
-			if err = stream.Send(vs.store.CollectErasureCodingHeartbeat()); err != nil {
+			if err = sendCollected(vs.store.CollectErasureCodingHeartbeat); err != nil {
 				glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
 				return "", err
 			}

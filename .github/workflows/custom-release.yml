@@ -38,8 +38,7 @@ jobs:
           set -euo pipefail
           go test ./weed/replication/sink/localsink -count=1
           go test ./weed/command -run 'TestBackup|TestEventSourceSuperseded|TestIsIgnorable404|TestMetadataProcessor' -count=1
-          go test ./weed/command -run 'TestUpdateLocalEntry|TestDeleteEvent' -count=1
-          go test ./weed/remote_storage/gcs -count=1
+          go test ./weed/mq/kafka/... ./weed/mq/broker/... -count=1
 
   build:
     needs: test
