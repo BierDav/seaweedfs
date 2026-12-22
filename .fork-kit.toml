@@ -131,3 +131,15 @@ paths = [
 tests = [
   "go test ./weed/mq/kafka/protocol",
 ]
+
+[[patch]]
+id = "log-buffer-small-windows"
+summary = "log_buffer: size the copies of small windows by their content, so a broker needs about a quarter of the memory (offered upstream; drop once a release contains it)"
+paths = [
+  "weed/util/log_buffer/log_buffer.go",
+  "weed/util/log_buffer/sealed_buffer.go",
+  "weed/util/log_buffer/sealed_buffer_memory_test.go",
+]
+tests = [
+  "go test ./weed/util/log_buffer",
+]
