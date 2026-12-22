@@ -11,6 +11,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -21,8 +22,12 @@ import (
 type recursiveFakeFiler struct {
 	*fakeBucketDeleteFiler
 	declined       bool
+	never          bool
 	recursiveCalls atomic.Int32
 	directoryCalls atomic.Int32
+	lookupCalls    atomic.Int32
+	// lookups that let a remote mount answer a miss
+	remoteLookups atomic.Int32
 }
 
 func (f *recursiveFakeFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
@@ -30,18 +35,22 @@ func (f *recursiveFakeFiler) ListEntries(req *filer_pb.ListEntriesRequest, strea
 	return f.fakeBucketDeleteFiler.ListEntries(req, stream)
 }
 
-// LookupDirectoryEntry answers an empty name with the directory itself, as
-// the filer does.
+// LookupDirectoryEntry resolves the joined path, as the filer does: an empty
+// name is the directory itself, and "." and ".." segments are cleaned.
 func (f *recursiveFakeFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
-	if req.Name == "" {
-		dir, name := toDirAndName(req.Directory)
-		req = &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name}
+	f.lookupCalls.Add(1)
+	if !req.SkipRemoteFetch {
+		f.remoteLookups.Add(1)
 	}
-	return f.fakeBucketDeleteFiler.LookupDirectoryEntry(ctx, req)
+	dir, name := toDirAndName(string(util.JoinPath(req.Directory, req.Name)))
+	return f.fakeBucketDeleteFiler.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 }
 
 func (f *recursiveFakeFiler) ListEntriesRecursive(req *filer_pb.ListEntriesRecursiveRequest, stream filer_pb.SeaweedFiler_ListEntriesRecursiveServer) error {
 	f.recursiveCalls.Add(1)
+	if f.never {
+		return filer_pb.RecursiveListingNeverError("not any directory")
+	}
 	if f.declined {
 		return status.Error(codes.Unimplemented, "not this store")
 	}
@@ -166,6 +175,44 @@ func TestRecursiveListingMatchesTheWalk(t *testing.T) {
 		}
 	}
 
+	t.Run("a page that finishes the tree resumes from its own last key without lookups", func(t *testing.T) {
+		// Iceberg file names carry many '-' and '.', each a marker candidate: the
+		// pass that confirms the tree is done looked every one of them up.
+		keys := []string{"ns/t1/data/00000-0-3f2a4b1c-9d8e-4f7a-8b6c-1d2e3f4a5b6c.parquet",
+			"ns/t1/data/00001-1-0c9d8e7f-6a5b-4c3d-2e1f-0a9b8c7d6e5f.parquet",
+			"ns/t1/metadata/snap-123-1-3f2a4b1c-9d8e-4f7a-8b6c-1d2e3f4a5b6c.avro", "ns/t1-x/a", "ns/t1.y/b", "ns/t10/c"}
+		filer.entriesByDir = filerTreeOf("/buckets/test", keys, nil)
+		defer func() { filer.entriesByDir = recursiveListingTree() }()
+		want, _ := listAll(t, true, "", 1000)
+		before := filer.lookupCalls.Load()
+		got, pages := listAll(t, false, "", 1000)
+		require.Equal(t, want, got)
+		require.Equal(t, 1, pages)
+		require.Equal(t, int32(0), filer.lookupCalls.Load()-before, "lookups on a one-page walk")
+		// a client's own marker still looks its candidates up
+		for _, marker := range []string{"ns/t1", "ns/t1/data/00000-0-3f2a4b1c-9d8e-4f7a-8b6c-1d2e3f4a5b6c.parquet"} {
+			require.Equal(t, list(t, true, "", marker, 1000), list(t, false, "", marker, 1000), "marker %q", marker)
+		}
+		before = filer.lookupCalls.Load()
+		list(t, false, "", "ns/t1", 1000)
+		require.Greater(t, filer.lookupCalls.Load()-before, int32(0), "a client's marker is looked up")
+	})
+
+	t.Run("marker and prefix lookups never ask a remote mount", func(t *testing.T) {
+		filer.declined = true
+		defer func() { filer.declined = false }()
+		for _, tc := range []struct{ prefix, marker string }{
+			{"", "a-b/x"}, {"", "00000-0-3f2a4b1c-9d8e.parquet"}, {"a/", ""}, {"a/", "a/y/z"},
+		} {
+			s3a.recursiveListDeclined.Delete("test")
+			lookups, remote := filer.lookupCalls.Load(), filer.remoteLookups.Load()
+			list(t, true, tc.prefix, tc.marker, 1000)
+			require.Greater(t, filer.lookupCalls.Load(), lookups, "prefix %q marker %q", tc.prefix, tc.marker)
+			require.Equal(t, remote, filer.remoteLookups.Load(), "prefix %q marker %q", tc.prefix, tc.marker)
+		}
+		s3a.recursiveListDeclined.Delete("test")
+	})
+
 	t.Run("a filer that declines is asked again only after a while", func(t *testing.T) {
 		filer.declined = true
 		defer func() { filer.declined = false }()
@@ -177,7 +224,30 @@ func TestRecursiveListingMatchesTheWalk(t *testing.T) {
 		require.Equal(t, want, got)
 		require.Equal(t, want, got2)
 		require.Equal(t, int32(1), filer.recursiveCalls.Load()-before)
+		require.Zero(t, s3a.recursiveListNotUntil.Load(), "a decline without the reason is this bucket's only")
 		s3a.recursiveListDeclined.Delete("test")
+	})
+
+	t.Run("a filer whose store can list nothing recursively is asked once per retry period, whatever the bucket", func(t *testing.T) {
+		filer.never = true
+		defer func() { filer.never = false; s3a.recursiveListNotUntil.Store(0) }()
+		s3a.recursiveListDeclined.Delete("test")
+		want, _ := listAll(t, false, "", 1000)
+		before := filer.recursiveCalls.Load()
+		got, _ := listAll(t, true, "", 1000)
+		require.Equal(t, want, got)
+		require.Equal(t, int32(1), filer.recursiveCalls.Load()-before)
+		// not the per-bucket memory: without it, still no second ask
+		s3a.recursiveListDeclined.Delete("test")
+		got2, _ := listAll(t, true, "", 1000)
+		require.Equal(t, want, got2)
+		require.Equal(t, int32(1), filer.recursiveCalls.Load()-before)
+		// not for good: once the period is over the filer is asked again,
+		// as a filer restarted on another store, or another filer, may answer
+		s3a.recursiveListNotUntil.Store(time.Now().Add(-time.Second).UnixNano())
+		got3, _ := listAll(t, true, "", 1000)
+		require.Equal(t, want, got3)
+		require.Equal(t, int32(2), filer.recursiveCalls.Load()-before)
 	})
 
 	t.Run("a deleted bucket's decline is dropped", func(t *testing.T) {
@@ -239,4 +309,84 @@ func TestRecursiveListingMatchesTheWalk(t *testing.T) {
 		require.Equal(t, want, got)
 		require.Greater(t, filer.directoryCalls.Load(), dirCalls, "the walk listed the page")
 	})
+}
+
+func TestRecursiveListingStaysInTheBucket(t *testing.T) {
+	tree := recursiveListingTree()
+	for dir, entries := range filerTreeOf("/buckets/other", nil, []string{"dir"}) {
+		tree[dir] = entries
+	}
+	for _, e := range tree["/buckets/other"] {
+		e.Attributes.Mime = s3_constants.FolderMimeType
+		e.Content = []byte("body")
+	}
+	filer := &recursiveFakeFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: tree}}
+	s3a := newFailoverTestServer(t, startFakeFiler(t, filer))
+	s3a.option.BucketsPath = "/buckets"
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test"})
+
+	for _, tc := range []struct{ prefix, marker string }{
+		{"", "../other/dir"},
+		{"", "/../other/dir"},
+		{"", "a/../../other/dir"},
+		{"../other/dir/", ""},
+		{"./../other/dir/", ""},
+	} {
+		response, err := s3a.listFilerEntries(context.Background(), listObjectsRequest{bucket: "test", prefix: tc.prefix, marker: tc.marker, requestMarker: tc.marker, maxKeys: 1000})
+		require.NoError(t, err)
+		for _, c := range response.Contents {
+			require.NotContains(t, c.Key, "other", "prefix %q marker %q", tc.prefix, tc.marker)
+		}
+	}
+
+	// a "." marker names no directory: the bucket's own entry does not shadow its child "test"
+	tree = filerTreeOf("/buckets/test", []string{"a"}, []string{"test"})
+	tree["/buckets"] = filerTreeOf("/buckets", nil, []string{"test"})["/buckets"]
+	for _, e := range tree["/buckets/test"] {
+		if e.Name == "test" {
+			e.Attributes.Mime = s3_constants.FolderMimeType
+			e.Content = []byte("body")
+		}
+	}
+	filer.entriesByDir = tree
+	for _, marker := range []string{".", ".."} {
+		response, err := s3a.listFilerEntries(context.Background(), listObjectsRequest{bucket: "test", marker: marker, requestMarker: marker, maxKeys: 1000})
+		require.NoError(t, err)
+		var keys []string
+		for _, c := range response.Contents {
+			keys = append(keys, c.Key)
+		}
+		require.Equal(t, []string{"a", "test/"}, keys, "marker %q", marker)
+	}
+
+	// backslash directories are literal filer names, in either key mode
+	filer.entriesByDir = filerTreeOf("/buckets/test", []string{`a\b/1`, `a\b/2`, `f\../a`, `f\../b`, "z"}, nil)
+	defer s3_constants.SetAllowBackslashInObjectKey(false)
+	for _, allowBackslash := range []bool{false, true} {
+		s3_constants.SetAllowBackslashInObjectKey(allowBackslash)
+		for _, fromStore := range []bool{false, true} {
+			if !fromStore {
+				s3a.recursiveListDeclined.Store("test", time.Now().Add(time.Hour))
+			} else {
+				s3a.recursiveListDeclined.Delete("test")
+			}
+			for _, tc := range []struct {
+				prefix, marker string
+				want           []string
+			}{
+				{"", `a\b/1`, []string{`a\b/2`, `f\../a`, `f\../b`, "z"}},
+				{"", `f\../a`, []string{`f\../b`, "z"}},
+				{`f\../`, "", []string{`f\../a`, `f\../b`}},
+			} {
+				response, err := s3a.listFilerEntries(context.Background(), listObjectsRequest{bucket: "test", prefix: tc.prefix, marker: tc.marker, requestMarker: tc.marker, maxKeys: 1000})
+				require.NoError(t, err)
+				var keys []string
+				for _, c := range response.Contents {
+					keys = append(keys, c.Key)
+				}
+				require.Equal(t, tc.want, keys, "allow backslash %v from store %v prefix %q marker %q", allowBackslash, fromStore, tc.prefix, tc.marker)
+			}
+		}
+	}
 }

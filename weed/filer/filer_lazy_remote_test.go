@@ -438,6 +438,129 @@ func TestMaybeLazyFetchFromRemote_HitsRemoteAndPersists(t *testing.T) {
 	assert.Equal(t, []byte("zstd"), stored.Extended["Content-Encoding"])
 }
 
+// writeDuringStatClient stores an entry at the path while the remote is asked,
+// as another filer on the same store does.
+type writeDuringStatClient struct {
+	stubRemoteClient
+	write func()
+}
+
+func (c *writeDuringStatClient) StatFile(*remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
+	c.write()
+	return c.statResult, nil
+}
+
+// An entry another filer stored while the remote was asked is newer than the
+// import: it stays, with its chunks, and answers the lookup.
+func TestMaybeLazyFetchFromRemote_KeepsEntryWrittenDuringStat(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { keepsEntryWrittenDuringStat(t, nil) })
+	t.Run("lock marked", func(t *testing.T) {
+		keepsEntryWrittenDuringStat(t, map[string][]byte{filer_pb.ExtLockRequiredKey: []byte("lock")})
+	})
+}
+
+func keepsEntryWrittenDuringStat(t *testing.T, extended map[string][]byte) {
+	t.Helper()
+	client := &writeDuringStatClient{stubRemoteClient: stubRemoteClient{
+		statResult: &filer_pb.RemoteEntry{RemoteMtime: 1700000000, RemoteSize: 1234},
+	}}
+	f, store := newPathStatFiler(t, "stub_lazy_written_during_stat", client)
+	putDirEntry(store, "/buckets")
+	putDirEntry(store, "/buckets/mybucket")
+	const path = "/buckets/mybucket/file.txt"
+	client.write = func() {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		store.entries[path] = &Entry{
+			FullPath: path,
+			Extended: extended,
+			Attr:     Attr{Mtime: time.Unix(1800000000, 0), Crtime: time.Unix(1800000000, 0), Mode: 0644, FileSize: 5},
+			Chunks:   []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 5}},
+		}
+	}
+
+	entry, err := f.maybeLazyFetchFromRemote(context.Background(), path)
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	assert.Len(t, entry.GetChunks(), 1, "the lookup answers with the newer entry")
+
+	stored, err := store.FindEntry(context.Background(), path)
+	require.NoError(t, err)
+	assert.Len(t, stored.GetChunks(), 1, "the import replaced the newer entry")
+	assert.Equal(t, uint64(5), stored.FileSize)
+}
+
+// conflictThenStore has an entry at path for the create's lookup, and answers
+// the lookups after that with thenEntry and then.
+type conflictThenStore struct {
+	*stubFilerStore
+	path      util.FullPath
+	armed     bool
+	thenEntry *Entry
+	then      error
+	seen      bool
+	deletes   int
+}
+
+func (s *conflictThenStore) DeleteEntry(ctx context.Context, p util.FullPath) error {
+	if p == s.path {
+		s.deletes++
+	}
+	return s.stubFilerStore.DeleteEntry(ctx, p)
+}
+
+func (s *conflictThenStore) FindEntry(ctx context.Context, p util.FullPath) (*Entry, error) {
+	if p != s.path || !s.armed {
+		return s.stubFilerStore.FindEntry(ctx, p)
+	}
+	if s.seen {
+		return s.thenEntry, s.then
+	}
+	s.seen = true
+	return &Entry{FullPath: p, Attr: Attr{Mode: 0644}}, nil
+}
+
+// The import that lost to another filer's entry is no answer, even when that
+// entry cannot be read back. Reading it back deletes nothing: what is expired
+// then may be a newer entry by the time it is deleted.
+func TestMaybeLazyFetchFromRemote_LostImportIsNoAnswer(t *testing.T) {
+	const path = util.FullPath("/buckets/mybucket/file.txt")
+	storeDown := errors.New("store down")
+	expired := &Entry{
+		FullPath: path,
+		Attr:     Attr{Mtime: time.Unix(1700000000, 0), Crtime: time.Unix(1700000000, 0), Mode: 0644, TtlSec: 1},
+		Extended: map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")},
+	}
+	ttlPassed := &Entry{FullPath: path, Attr: expired.Attr}
+	for name, tc := range map[string]struct {
+		thenEntry  *Entry
+		then, want error
+	}{
+		"expired since":    {thenEntry: expired, want: filer_pb.ErrNotFound},
+		"ttl passed since": {thenEntry: ttlPassed, want: filer_pb.ErrNotFound},
+		"deleted again":    {then: filer_pb.ErrNotFound, want: filer_pb.ErrNotFound},
+		"store fails":      {then: storeDown, want: storeDown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := &writeDuringStatClient{stubRemoteClient: stubRemoteClient{
+				statResult: &filer_pb.RemoteEntry{RemoteMtime: 1700000000, RemoteSize: 1234},
+			}}
+			f, stub := newPathStatFiler(t, "stub_lazy_lost_import", client)
+			putDirEntry(stub, "/buckets")
+			putDirEntry(stub, "/buckets/mybucket")
+			store := &conflictThenStore{stubFilerStore: stub, path: path, thenEntry: tc.thenEntry, then: tc.then}
+			f.Store = NewFilerStoreWrapper(store)
+			client.write = func() { store.armed = true }
+
+			entry, fromStore, err := f.findEntry(context.Background(), path)
+			assert.ErrorIs(t, err, tc.want)
+			assert.Nil(t, entry)
+			assert.False(t, fromStore, "a create would skip reading the hard link it replaces")
+			assert.Zero(t, store.deletes)
+		})
+	}
+}
+
 // pathStatRemoteClient stats only the objects it holds, keyed by remote path.
 type pathStatRemoteClient struct {
 	stubRemoteClient
@@ -764,6 +887,47 @@ func TestMaybeLazyFetchFromRemote_ContextGuardPreventsRecursion(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, entry)
 	assert.Equal(t, 0, countingStub.statCalls, "guard should prevent StatFile from being called")
+}
+
+func TestFindEntry_DisableRemoteLazyFetchNeverAsksTheRemote(t *testing.T) {
+	const storageType = "stub_lazy_disabled"
+	countingStub := &countingRemoteClient{
+		stubRemoteClient: stubRemoteClient{
+			statResult: &filer_pb.RemoteEntry{RemoteMtime: 1, RemoteSize: 1},
+		},
+	}
+	defer registerStubMaker(t, storageType, countingStub)()
+
+	conf := &remote_pb.RemoteConf{Name: "solestore", Type: storageType}
+	rs := NewFilerRemoteStorage()
+	rs.storageNameToConf[conf.Name] = conf
+	rs.mapDirectoryToRemoteStorage("/buckets/mybucket", &remote_pb.RemoteStorageLocation{
+		Name:   "solestore",
+		Bucket: "mybucket",
+		Path:   "/",
+	})
+
+	store := newStubFilerStore()
+	f := newTestFiler(t, store, rs)
+
+	// Control: with the default, the same miss is answered from the remote.
+	entry, err := f.FindEntry(context.Background(), "/buckets/mybucket/known.txt")
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	require.NotZero(t, countingStub.statCalls)
+	asked := countingStub.statCalls
+
+	f.DisableRemoteLazyFetch = true
+	entry, err = f.FindEntry(context.Background(), "/buckets/mybucket/file.txt")
+	assert.ErrorIs(t, err, filer_pb.ErrNotFound)
+	assert.Nil(t, entry)
+	assert.Equal(t, asked, countingStub.statCalls, "a lookup that misses must not reach the remote")
+
+	// An entry the filer already holds is still found.
+	entry, err = f.FindEntry(context.Background(), "/buckets/mybucket/known.txt")
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	assert.Equal(t, asked, countingStub.statCalls)
 }
 
 func TestCreateEntry_SkipsTheLazyFetchInsideAStoreTransaction(t *testing.T) {
@@ -1443,6 +1607,42 @@ func TestMaybeLazyListFromRemote_DisabledWhenTTLZero(t *testing.T) {
 	assert.Equal(t, 0, stub.listDirCalls, "should not call remote when TTL is 0")
 }
 
+func TestMaybeLazyListFromRemote_DisabledWithRemoteLazyFetchOff(t *testing.T) {
+	const storageType = "stub_lazy_list_fetch_off"
+	stub := &stubRemoteClient{
+		listDirFn: func(loc *remote_pb.RemoteStorageLocation, visitFn remote_storage.VisitFunc) error {
+			return visitFn("/", "file.txt", false, &filer_pb.RemoteEntry{
+				RemoteMtime: 1700000000, RemoteSize: 10,
+			})
+		},
+	}
+	defer registerStubMaker(t, storageType, stub)()
+
+	conf := &remote_pb.RemoteConf{Name: "fetchoffstore", Type: storageType}
+	rs := NewFilerRemoteStorage()
+	rs.storageNameToConf[conf.Name] = conf
+	rs.mapDirectoryToRemoteStorage("/buckets/mybucket", &remote_pb.RemoteStorageLocation{
+		Name:                   "fetchoffstore",
+		Bucket:                 "mybucket",
+		Path:                   "/",
+		ListingCacheTtlSeconds: 300,
+	})
+
+	store := newStubFilerStore()
+	f := newTestFiler(t, store, rs)
+
+	f.DisableRemoteLazyFetch = true
+	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+	assert.Equal(t, 0, stub.listDirCalls, "should not list the remote with the lazy fetch off")
+	assert.Nil(t, store.getEntry("/buckets/mybucket/file.txt"))
+
+	// Control: the same mount lists the remote with the default.
+	f.DisableRemoteLazyFetch = false
+	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+	assert.Equal(t, 1, stub.listDirCalls)
+	assert.NotNil(t, store.getEntry("/buckets/mybucket/file.txt"))
+}
+
 func TestMaybeLazyListFromRemote_TTLCachePreventsSecondCall(t *testing.T) {
 	const storageType = "stub_lazy_list_ttl"
 	stub := &stubRemoteClient{
@@ -1523,19 +1723,16 @@ func TestMaybeLazyListFromRemote_SkipsLocalOnlyEntries(t *testing.T) {
 	assert.Nil(t, localEntry.Remote, "local-only entry should keep nil Remote")
 }
 
-func TestMaybeLazyListFromRemote_MergesExistingRemoteEntry(t *testing.T) {
-	const storageType = "stub_lazy_list_merge"
+// newListMergeFiler mounts /buckets/mybucket on a remote that lists one
+// object, cached.txt, and stores existing at that path.
+func newListMergeFiler(t *testing.T, storageType string, listed *filer_pb.RemoteEntry, existing *Entry) (*Filer, *stubFilerStore, *stubRemoteClient) {
+	t.Helper()
 	stub := &stubRemoteClient{
 		listDirFn: func(loc *remote_pb.RemoteStorageLocation, visitFn remote_storage.VisitFunc) error {
-			return visitFn("/", "cached.txt", false, &filer_pb.RemoteEntry{
-				RemoteMtime: 1700000099, // updated mtime
-				RemoteSize:  200,        // updated size
-				RemoteETag:  "new-etag",
-				StorageName: "mergestore",
-			})
+			return visitFn("/", "cached.txt", false, listed)
 		},
 	}
-	defer registerStubMaker(t, storageType, stub)()
+	t.Cleanup(registerStubMaker(t, storageType, stub))
 
 	conf := &remote_pb.RemoteConf{Name: "mergestore", Type: storageType}
 	rs := NewFilerRemoteStorage()
@@ -1548,11 +1745,12 @@ func TestMaybeLazyListFromRemote_MergesExistingRemoteEntry(t *testing.T) {
 	})
 
 	store := newStubFilerStore()
-	// Pre-populate an existing remote-backed entry with chunks and extended attrs
-	existingChunks := []*filer_pb.FileChunk{
-		{FileId: "1,abc123", Size: 100, Offset: 0},
-	}
-	store.entries["/buckets/mybucket/cached.txt"] = &Entry{
+	store.entries[string(existing.FullPath)] = existing
+	return newTestFiler(t, store, rs), store, stub
+}
+
+func cachedRemoteEntry(chunks []*filer_pb.FileChunk, syncTsNs int64) *Entry {
+	return &Entry{
 		FullPath: "/buckets/mybucket/cached.txt",
 		Attr: Attr{
 			Mode:     0644,
@@ -1561,19 +1759,33 @@ func TestMaybeLazyListFromRemote_MergesExistingRemoteEntry(t *testing.T) {
 			Gid:      1000,
 			Mtime:    time.Unix(1700000000, 0),
 			Crtime:   time.Unix(1699000000, 0),
+			Md5:      []byte("old-md5"),
 		},
-		Chunks: existingChunks,
+		Chunks: chunks,
 		Extended: map[string][]byte{
-			"user.custom": []byte("myvalue"),
+			"user.custom":           []byte("myvalue"),
+			s3_constants.ExtETagKey: []byte("old-etag-1"),
 		},
 		Remote: &filer_pb.RemoteEntry{
-			RemoteMtime: 1700000000,
-			RemoteSize:  100,
-			RemoteETag:  "old-etag",
-			StorageName: "mergestore",
+			RemoteMtime:       1700000000,
+			RemoteSize:        100,
+			RemoteETag:        "old-etag",
+			StorageName:       "mergestore",
+			LastLocalSyncTsNs: syncTsNs,
 		},
 	}
-	f := newTestFiler(t, store, rs)
+}
+
+func TestMaybeLazyListFromRemote_MergesExistingRemoteEntry(t *testing.T) {
+	existingChunks := []*filer_pb.FileChunk{
+		{FileId: "1,abc123", Size: 100, Offset: 0},
+	}
+	f, store, stub := newListMergeFiler(t, "stub_lazy_list_merge", &filer_pb.RemoteEntry{
+		RemoteMtime: 1700000099, // updated mtime
+		RemoteSize:  200,        // updated size
+		RemoteETag:  "new-etag",
+		StorageName: "mergestore",
+	}, cachedRemoteEntry(existingChunks, time.Unix(1700000050, 0).UnixNano()))
 
 	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
 	assert.Equal(t, 1, stub.listDirCalls)
@@ -1588,13 +1800,142 @@ func TestMaybeLazyListFromRemote_MergesExistingRemoteEntry(t *testing.T) {
 	assert.Equal(t, uint64(200), merged.FileSize)
 	assert.Equal(t, time.Unix(1700000099, 0), merged.Mtime)
 
+	// The cached copy is the previous object: reads must go to the remote
+	assert.Empty(t, merged.Chunks, "stale cached chunks must be dropped")
+	assert.Nil(t, merged.Md5)
+	assert.NotContains(t, merged.Extended, s3_constants.ExtETagKey, "the old object's ETag must not describe the new one")
+	assert.True(t, merged.IsInRemoteOnly())
+	var deleted []string
+	f.FileIdDeletionQueue.Consume(func(ids []string) { deleted = append(deleted, ids...) })
+	assert.Equal(t, []string{"1,abc123"}, deleted)
+
 	// Local state should be preserved
-	assert.Equal(t, existingChunks, merged.Chunks, "chunks must be preserved")
 	assert.Equal(t, []byte("myvalue"), merged.Extended["user.custom"], "extended attrs must be preserved")
 	assert.Equal(t, uint32(1000), merged.Uid, "uid must be preserved")
 	assert.Equal(t, uint32(1000), merged.Gid, "gid must be preserved")
 	assert.Equal(t, os.FileMode(0644), merged.Mode, "mode must be preserved")
 	assert.Equal(t, time.Unix(1699000000, 0), merged.Crtime, "crtime must be preserved")
+}
+
+func TestMaybeLazyListFromRemote_KeepsCacheOfSameRemoteObject(t *testing.T) {
+	existingChunks := []*filer_pb.FileChunk{
+		{FileId: "1,abc123", Size: 100, Offset: 0},
+	}
+	syncTsNs := time.Unix(1700000050, 0).UnixNano()
+	f, store, _ := newListMergeFiler(t, "stub_lazy_list_same", &filer_pb.RemoteEntry{
+		RemoteMtime: 1700000000,
+		RemoteSize:  100,
+		RemoteETag:  "old-etag",
+		StorageName: "mergestore",
+	}, cachedRemoteEntry(existingChunks, syncTsNs))
+
+	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+
+	kept := store.getEntry("/buckets/mybucket/cached.txt")
+	require.NotNil(t, kept)
+	assert.Equal(t, existingChunks, kept.Chunks)
+	assert.Equal(t, syncTsNs, kept.Remote.LastLocalSyncTsNs, "the cache stamp keeps the copy evictable")
+	assert.True(t, IsEvictableRemoteEntry(kept))
+}
+
+func TestMaybeLazyListFromRemote_StampsEncodingOfSameRemoteObject(t *testing.T) {
+	existingChunks := []*filer_pb.FileChunk{
+		{FileId: "1,abc123", Size: 100, Offset: 0},
+	}
+	syncTsNs := time.Unix(1700000050, 0).UnixNano()
+	f, store, _ := newListMergeFiler(t, "stub_lazy_list_same_encoding", &filer_pb.RemoteEntry{
+		RemoteMtime:           1700000000,
+		RemoteSize:            100,
+		RemoteETag:            "old-etag",
+		StorageName:           "mergestore",
+		RemoteContentEncoding: proto.String("gzip"),
+	}, cachedRemoteEntry(existingChunks, syncTsNs))
+
+	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+
+	kept := store.getEntry("/buckets/mybucket/cached.txt")
+	require.NotNil(t, kept)
+	assert.Equal(t, existingChunks, kept.Chunks)
+	assert.Equal(t, syncTsNs, kept.Remote.LastLocalSyncTsNs)
+	assert.Equal(t, "gzip", kept.Remote.GetRemoteContentEncoding())
+	assert.Equal(t, []byte("gzip"), kept.Extended["Content-Encoding"])
+}
+
+func TestMaybeLazyListFromRemote_RefreshesRemoteOnlyEntry(t *testing.T) {
+	f, store, _ := newListMergeFiler(t, "stub_lazy_list_remote_only", &filer_pb.RemoteEntry{
+		RemoteMtime: 1700000099,
+		RemoteSize:  200,
+		RemoteETag:  "new-etag",
+		StorageName: "mergestore",
+	}, cachedRemoteEntry(nil, 0))
+
+	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+
+	refreshed := store.getEntry("/buckets/mybucket/cached.txt")
+	require.NotNil(t, refreshed)
+	assert.Equal(t, "new-etag", refreshed.Remote.RemoteETag)
+	assert.Equal(t, uint64(200), refreshed.FileSize)
+	assert.Nil(t, refreshed.Md5, "the old object's md5 must not describe the new one")
+	assert.NotContains(t, refreshed.Extended, s3_constants.ExtETagKey, "the old object's ETag must not describe the new one")
+	assert.True(t, refreshed.IsInRemoteOnly())
+}
+
+func TestMaybeLazyListFromRemote_KeepsUnsyncedLocalWrite(t *testing.T) {
+	localChunks := []*filer_pb.FileChunk{
+		{FileId: "1,def456", Size: 30, Offset: 0},
+	}
+	written := cachedRemoteEntry(localChunks, 0)
+	written.FileSize = 30
+	f, store, _ := newListMergeFiler(t, "stub_lazy_list_local_write", &filer_pb.RemoteEntry{
+		RemoteMtime: 1700000099,
+		RemoteSize:  200,
+		RemoteETag:  "new-etag",
+		StorageName: "mergestore",
+	}, written)
+
+	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+
+	kept := store.getEntry("/buckets/mybucket/cached.txt")
+	require.NotNil(t, kept)
+	assert.Equal(t, localChunks, kept.Chunks)
+	assert.Equal(t, uint64(30), kept.FileSize)
+	assert.Equal(t, "old-etag", kept.Remote.RemoteETag)
+}
+
+func TestMaybeLazyListFromRemote_KeepsPendingLocalChanges(t *testing.T) {
+	changed := &filer_pb.RemoteEntry{RemoteMtime: 1700000099, RemoteSize: 200, RemoteETag: "new-etag", StorageName: "mergestore"}
+	sameWithEncoding := &filer_pb.RemoteEntry{RemoteMtime: 1700000000, RemoteSize: 100, RemoteETag: "old-etag", StorageName: "mergestore", RemoteContentEncoding: proto.String("gzip")}
+
+	truncated := cachedRemoteEntry(nil, 0)
+	truncated.FileSize = 0
+	unsyncedWrite := cachedRemoteEntry([]*filer_pb.FileChunk{{FileId: "1,def456", Size: 30}}, 0)
+	unsyncedWrite.FileSize = 30
+	syncedInline := cachedRemoteEntry(nil, time.Unix(1700000050, 0).UnixNano())
+	syncedInline.Content = []byte("inline")
+	syncedInline.FileSize = 6
+	hardLinked := cachedRemoteEntry([]*filer_pb.FileChunk{{FileId: "1,abc123", Size: 100}}, time.Unix(1700000050, 0).UnixNano())
+	hardLinked.HardLinkId = HardLinkId("link-1")
+
+	for name, tc := range map[string]struct {
+		listed   *filer_pb.RemoteEntry
+		existing *Entry
+		wantSize uint64
+		wantETag string
+	}{
+		"truncate, remote changed":       {changed, truncated, 0, "old-etag"},
+		"unsynced write, encoding known": {sameWithEncoding, unsyncedWrite, 30, "old-etag"},
+		"synced inline, remote changed":  {changed, syncedInline, 200, "new-etag"},
+		"hard-linked cache":              {changed, hardLinked, 100, "old-etag"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, store, _ := newListMergeFiler(t, "stub_lazy_list_pending_"+strings.ReplaceAll(name, " ", "_"), tc.listed, tc.existing)
+			f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+			got := store.getEntry("/buckets/mybucket/cached.txt")
+			require.NotNil(t, got)
+			assert.Equal(t, tc.wantSize, got.FileSize)
+			assert.Equal(t, tc.wantETag, got.Remote.RemoteETag)
+		})
+	}
 }
 
 func TestMaybeLazyListFromRemote_ContextGuardPreventsRecursion(t *testing.T) {
