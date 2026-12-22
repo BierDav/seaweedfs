@@ -82,9 +82,11 @@ paths = [
   "weed/mq/kafka/gateway/server.go",
   "weed/mq/kafka/protocol/handler.go",
   "weed/mq/kafka/protocol/advertised_address_test.go",
+  "weed/mq/kafka/gateway/server_address_test.go",
 ]
 tests = [
   "go test ./weed/mq/kafka/protocol -run AdvertisedAddress",
+  "go test ./weed/mq/kafka/gateway",
 ]
 
 [[patch]]
