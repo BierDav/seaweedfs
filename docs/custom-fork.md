@@ -7,7 +7,8 @@
   to a local mirror (no longer deployed).
 - `mq-kafka-*` make `weed mq.kafka.gateway` usable as Sentry's Kafka: it
   follows the live brokers when one is lost, carries messages above 1 MB,
-  honors `-port` and `-default-partitions`, and runs without a Schema
+  creates many topics at once, honors `-port` and `-default-partitions`, and
+  runs without a Schema
   Registry. All are offered upstream; drop each once a release contains it.
 
 The two `filer.remote.sync` patches are gone since 4.59, which contains them
