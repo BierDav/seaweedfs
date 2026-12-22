@@ -19,6 +19,8 @@ path = "src/main.rs"
 # Disable with --no-default-features for 4-byte offsets (32GB max volume size).
 default = ["5bytes"]
 5bytes = []
+# TLS and JWTs on the AWS-LC FIPS 140-3 module. Building it needs CMake and Go.
+fips = ["seaweed-common/fips"]
 
 [lints.clippy]
 # Protobuf message literals keep `..Default::default()` on purpose: it is
@@ -62,7 +64,7 @@ clap = { version = "4", features = ["derive"] }
 prometheus = { version = "0.13", default-features = false, features = ["process"] }
 
 # JWT
-jsonwebtoken = { version = "10", features = ["rust_crypto"] }
+jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
 
 # TLS
 rustls = "0.23"
@@ -75,7 +77,7 @@ webpki-roots = "1"
 rusty-leveldb = "3"
 
 # Disk-backed needle map (alternative to in-memory HashMap)
-redb = "4"
+redb = "5"
 
 # Reed-Solomon erasure coding
 reed-solomon-erasure = "6"
@@ -146,6 +148,10 @@ aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-s3 = { version = "1.125.0", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"] }
 aws-credential-types = "1"
 aws-types = "1"
+# Already in the tree through aws-sdk-s3; needed directly to guard the
+# addresses its HTTP client dials.
+aws-smithy-http-client = { version = "1", features = ["rustls-aws-lc"] }
+aws-smithy-runtime-api = "1"
 
 # pprof is Unix-only (requires libc/nix APIs not available on Windows)
 [target.'cfg(unix)'.dependencies]
@@ -160,9 +166,6 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 tempfile = "3"
 # Paused-time tests drive the write-queue batch window deterministically.
 tokio = { version = "1", features = ["full", "test-util"] }
-# Already a transitive dependency of aws-sdk-s3 at a single locked version;
-# needed directly only for the canned HttpClient in remote_storage::s3 tests.
-aws-smithy-runtime-api = "1"
 
 [build-dependencies]
 tonic-prost-build = "0.14"
